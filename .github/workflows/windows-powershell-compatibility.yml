@@ -1240,3 +1240,371 @@ jobs:
               Write-Output ('PARSER_OBSERVATION properties='+$o.PSObject.Properties.Count+' flag='+$o.flag)
             } catch { Write-Output 'PARSER_OBSERVATION rejected' }
           }
+      - name: Validate bounded raw JSON profile
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          # Standalone synthetic JSON profile check. No network or filesystem operations.
+          # Input is already decoded text; strict UTF-8 HTTP decoding is a separate boundary.
+          function Test-StrictJsonText([string]$Text) {
+              $ErrorActionPreference='Stop'
+              $state=@{pos=0; nodes=0}
+              function Reject([string]$code) { throw [System.FormatException]::new($code) }
+              function Peek { if ($state.pos -ge $Text.Length) { return '' }; return [string]$Text[$state.pos] }
+              function Skip {
+                  while ($state.pos -lt $Text.Length -and @(32,9,10,13) -contains [int][char]$Text[$state.pos]) { $state.pos++ }
+              }
+              function Take([string]$expected) {
+                  Skip
+                  if ((Peek) -cne $expected) { Reject 'SYNTAX' }
+                  $state.pos++
+              }
+              $timeout=[TimeSpan]::FromMilliseconds(200)
+              $quoted=[regex]::new('\G"(?:[^"\\\x00-\x1F]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"',[System.Text.RegularExpressions.RegexOptions]::CultureInvariant,$timeout)
+              $number=[regex]::new('\G-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?',[System.Text.RegularExpressions.RegexOptions]::CultureInvariant,$timeout)
+              function ReadString {
+                  Skip
+                  $m=$quoted.Match($Text,$state.pos)
+                  if (-not $m.Success) { Reject 'STRING' }
+                  $state.pos += $m.Length
+                  $s=$m.Value.Substring(1,$m.Length-2)
+                  $out=[System.Text.StringBuilder]::new()
+                  for ($i=0;$i -lt $s.Length;$i++) {
+                      $ch=$s[$i]
+                      if ($ch -eq [char]92) {
+                          $i++
+                          switch -CaseSensitive ([string]$s[$i]) {
+                              'u' { $ch=[char][Convert]::ToInt32($s.Substring($i+1,4),16); $i+=4 }
+                              'b' { $ch=[char]8 }
+                              'f' { $ch=[char]12 }
+                              'n' { $ch=[char]10 }
+                              'r' { $ch=[char]13 }
+                              't' { $ch=[char]9 }
+                              default { $ch=$s[$i] }
+                          }
+                      }
+                      [void]$out.Append($ch)
+                  }
+                  $decoded=$out.ToString()
+                  for ($j=0;$j -lt $decoded.Length;$j++) {
+                      if ([char]::IsHighSurrogate($decoded[$j])) {
+                          if ($j+1 -ge $decoded.Length -or -not [char]::IsLowSurrogate($decoded[$j+1])) { Reject 'UNICODE' }
+                          $j++
+                      } elseif ([char]::IsLowSurrogate($decoded[$j])) { Reject 'UNICODE' }
+                  }
+                  return $decoded
+              }
+              function ReadValue([int]$depth) {
+                  if ($depth -gt 32) { Reject 'DEPTH' }
+                  $state.nodes++
+                  if ($state.nodes -gt 8192) { Reject 'NODES' }
+                  Skip
+                  $ch=Peek
+                  if ($ch -ceq '{') {
+                      Take '{'
+                      $keys=[System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                      Skip
+                      if ((Peek) -ceq '}') { Take '}'; return }
+                      while ($true) {
+                          $key=ReadString
+                          if ($key -cnotmatch '\A[A-Za-z_][A-Za-z0-9_]{0,127}\z') { Reject 'KEY_PROFILE' }
+                          if (-not $keys.Add($key)) { Reject 'DUPLICATE_KEY' }
+                          Take ':'
+                          ReadValue ($depth+1)
+                          Skip
+                          if ((Peek) -ceq '}') { Take '}'; return }
+                          Take ','
+                      }
+                  }
+                  if ($ch -ceq '[') {
+                      Take '['
+                      Skip
+                      if ((Peek) -ceq ']') { Take ']'; return }
+                      while ($true) {
+                          ReadValue ($depth+1)
+                          Skip
+                          if ((Peek) -ceq ']') { Take ']'; return }
+                          Take ','
+                      }
+                  }
+                  if ($ch -ceq '"') { $null=ReadString; return }
+                  foreach ($literal in @('true','false','null')) {
+                      if ($Text.Length-$state.pos -ge $literal.Length -and [string]::CompareOrdinal($Text,$state.pos,$literal,0,$literal.Length) -eq 0) {
+                          $state.pos += $literal.Length
+                          return
+                      }
+                  }
+                  $m=$number.Match($Text,$state.pos)
+                  if (-not $m.Success) { Reject 'SYNTAX' }
+                  $n=$m.Value
+                  $state.pos += $m.Length
+                  # Conservative numeric profile: no exponent; 15 digits for decimals.
+                  if ($n -cmatch '[eE]' -or ($n.Contains('.') -and ($n -replace '[^0-9]','').Length -gt 15) -or ($n -replace '[^0-9]','').Length -gt 16) { Reject 'NUMBER_PROFILE' }
+                  $v=[decimal]0
+                  if (-not [decimal]::TryParse($n,[Globalization.NumberStyles]::AllowLeadingSign -bor [Globalization.NumberStyles]::AllowDecimalPoint,[Globalization.CultureInfo]::InvariantCulture,[ref]$v) -or [Math]::Abs($v) -gt [decimal]9007199254740991) { Reject 'NUMBER_PROFILE' }
+              }
+              try {
+                  $utf8=[System.Text.UTF8Encoding]::new($false,$true)
+                  if ($Text.Length -gt 65536 -or $utf8.GetByteCount($Text) -gt 65536) { Reject 'SIZE' }
+                  Skip
+                  if ((Peek) -cne '{' -and (Peek) -cne '[') { Reject 'ROOT' }
+                  ReadValue 1
+                  Skip
+                  if ($state.pos -ne $Text.Length) { Reject 'TRAILING' }
+                  return [pscustomobject]@{status='PASS_PROFILE_ONLY'}
+              } catch [System.FormatException] {
+                  return [pscustomobject]@{status='HOLD';reason=$_.Exception.Message}
+              } catch {
+                  return [pscustomobject]@{status='ERROR'}
+              }
+          }
+          
+          $cases=ConvertFrom-Json -InputObject @'
+          [
+            {
+              "id": "unique",
+              "input": "{\"flag\":true,\"count\":0}",
+              "accept": true
+            },
+            {
+              "id": "exact_duplicate",
+              "input": "{\"flag\":false,\"flag\":true}",
+              "accept": false
+            },
+            {
+              "id": "case_duplicate",
+              "input": "{\"flag\":false,\"FLAG\":true}",
+              "accept": false
+            },
+            {
+              "id": "escaped_duplicate",
+              "input": "{\"flag\":false,\"\\u0066lag\":true}",
+              "accept": false
+            },
+            {
+              "id": "nested_duplicate",
+              "input": "{\"a\":{\"b\":0,\"b\":1}}",
+              "accept": false
+            },
+            {
+              "id": "sibling_same",
+              "input": "{\"a\":{\"b\":1},\"c\":{\"b\":2}}",
+              "accept": true
+            },
+            {
+              "id": "array_same",
+              "input": "[{\"a\":1},{\"a\":2}]",
+              "accept": true
+            },
+            {
+              "id": "array_dup",
+              "input": "[{\"a\":1,\"A\":2}]",
+              "accept": false
+            },
+            {
+              "id": "literal_key_text",
+              "input": "{\"a\":\"\\\"a\\\":0, \\\"a\\\":1\"}",
+              "accept": true
+            },
+            {
+              "id": "trailing_comma",
+              "input": "{\"a\":1,}",
+              "accept": false
+            },
+            {
+              "id": "array_trailing_comma",
+              "input": "[1,]",
+              "accept": false
+            },
+            {
+              "id": "comment",
+              "input": "{\"a\":1/*x*/}",
+              "accept": false
+            },
+            {
+              "id": "nan",
+              "input": "{\"a\":NaN}",
+              "accept": false
+            },
+            {
+              "id": "infinity",
+              "input": "{\"a\":Infinity}",
+              "accept": false
+            },
+            {
+              "id": "two_roots",
+              "input": "{}{}",
+              "accept": false
+            },
+            {
+              "id": "missing_end",
+              "input": "{\"a\":1",
+              "accept": false
+            },
+            {
+              "id": "empty_key",
+              "input": "{\"\":1}",
+              "accept": false
+            },
+            {
+              "id": "unicode_key",
+              "input": "{\"\\u00e9\":1}",
+              "accept": false
+            },
+            {
+              "id": "root_array",
+              "input": "[]",
+              "accept": true
+            },
+            {
+              "id": "scalar_root",
+              "input": "true",
+              "accept": false
+            },
+            {
+              "id": "empty_object",
+              "input": "{}",
+              "accept": true
+            },
+            {
+              "id": "ws",
+              "input": " \t\r\n{} \n",
+              "accept": true
+            },
+            {
+              "id": "bad_ws",
+              "input": "\u00a0{}",
+              "accept": false
+            },
+            {
+              "id": "bad_escape",
+              "input": "{\"a\":\"\\x41\"}",
+              "accept": false
+            },
+            {
+              "id": "raw_control",
+              "input": "{\"a\":\"\n\"}",
+              "accept": false
+            },
+            {
+              "id": "valid_escapes",
+              "input": "{\"a\":\"\\\"\\\\\\/\\b\\f\\n\\r\\t\"}",
+              "accept": true
+            },
+            {
+              "id": "paired_surrogate",
+              "input": "{\"a\":\"\\uD83D\\uDE00\"}",
+              "accept": true
+            },
+            {
+              "id": "high_surrogate",
+              "input": "{\"a\":\"\\uD800\"}",
+              "accept": false
+            },
+            {
+              "id": "low_surrogate",
+              "input": "{\"a\":\"\\uDC00\"}",
+              "accept": false
+            },
+            {
+              "id": "reversed_pair",
+              "input": "{\"a\":\"\\uDC00\\uD800\"}",
+              "accept": false
+            },
+            {
+              "id": "leading_zero",
+              "input": "{\"a\":01}",
+              "accept": false
+            },
+            {
+              "id": "plus_number",
+              "input": "{\"a\":+1}",
+              "accept": false
+            },
+            {
+              "id": "decimal",
+              "input": "{\"a\":0.125}",
+              "accept": true
+            },
+            {
+              "id": "integer_max",
+              "input": "{\"a\":9007199254740991}",
+              "accept": true
+            },
+            {
+              "id": "integer_over",
+              "input": "{\"a\":9007199254740992}",
+              "accept": false
+            },
+            {
+              "id": "negative_max",
+              "input": "{\"a\":-9007199254740991}",
+              "accept": true
+            },
+            {
+              "id": "exponent",
+              "input": "{\"a\":1e0}",
+              "accept": false
+            },
+            {
+              "id": "decimal_precision",
+              "input": "{\"a\":1.0000000000000001}",
+              "accept": false
+            },
+            {
+              "id": "decimal_no_digits",
+              "input": "{\"a\":1.}",
+              "accept": false
+            },
+            {
+              "id": "bool_upper",
+              "input": "{\"a\":TRUE}",
+              "accept": false
+            },
+            {
+              "id": "depth_limit",
+              "input": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+              "accept": true
+            },
+            {
+              "id": "depth_over",
+              "input": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+              "accept": false
+            },
+            {
+              "id": "key_length",
+              "input": "{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1}",
+              "accept": true
+            },
+            {
+              "id": "key_over",
+              "input": "{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\":1}",
+              "accept": false
+            },
+            {
+              "id": "non_identifier",
+              "input": "{\"a-b\":1}",
+              "accept": false
+            },
+            {
+              "id": "trailing_junk",
+              "input": "{}x",
+              "accept": false
+            }
+          ]
+          '@
+          $cases=@($cases) + @(
+              [pscustomobject]@{id='size_limit';input=('{"a":"'+('x'*65528)+'"}');accept=$true},
+              [pscustomobject]@{id='size_over';input=('{"a":"'+('x'*65529)+'"}');accept=$false},
+              [pscustomobject]@{id='utf8_size_over';input=('{"a":"'+([string][char]233*32765)+'"}');accept=$false},
+              [pscustomobject]@{id='nodes_over';input=('['+((@('0')*8192) -join ',')+']');accept=$false}
+          )
+          $passed=0
+          foreach ($c in $cases) {
+              $r=Test-StrictJsonText $c.input
+              $want='HOLD'; if ($c.accept) { $want='PASS_PROFILE_ONLY' }
+              if ($r.status -ceq $want) { $passed++; Write-Output ('PASS '+$c.id) }
+              else { Write-Output ('FAIL '+$c.id+' expected='+$want+' actual='+$r.status) }
+          }
+          Write-Output ('RAW_PROFILE passed='+$passed+' total='+$cases.Count)
+          if ($passed -ne 50 -or $cases.Count -ne 50) { throw 'RAW_PROFILE_FAILED' }
