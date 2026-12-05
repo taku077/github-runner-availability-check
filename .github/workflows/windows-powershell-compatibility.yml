@@ -1608,3 +1608,273 @@ jobs:
           }
           Write-Output ('RAW_PROFILE passed='+$passed+' total='+$cases.Count)
           if ($passed -ne 50 -or $cases.Count -ne 50) { throw 'RAW_PROFILE_FAILED' }
+      - name: Validate synthetic response body boundary
+        shell: powershell
+        run: |
+          # Standalone synthetic JSON profile check. No network or filesystem operations.
+          # Input is already decoded text; strict UTF-8 HTTP decoding is a separate boundary.
+          function Test-StrictJsonText([string]$Text) {
+              $ErrorActionPreference='Stop'
+              $state=@{pos=0; nodes=0}
+              function Reject([string]$code) { throw [System.FormatException]::new($code) }
+              function Peek { if ($state.pos -ge $Text.Length) { return '' }; return [string]$Text[$state.pos] }
+              function Skip {
+                  while ($state.pos -lt $Text.Length -and @(32,9,10,13) -contains [int][char]$Text[$state.pos]) { $state.pos++ }
+              }
+              function Take([string]$expected) {
+                  Skip
+                  if ((Peek) -cne $expected) { Reject 'SYNTAX' }
+                  $state.pos++
+              }
+              $timeout=[TimeSpan]::FromMilliseconds(200)
+              $quoted=[regex]::new('\G"(?:[^"\\\x00-\x1F]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"',[System.Text.RegularExpressions.RegexOptions]::CultureInvariant,$timeout)
+              $number=[regex]::new('\G-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?',[System.Text.RegularExpressions.RegexOptions]::CultureInvariant,$timeout)
+              function ReadString {
+                  Skip
+                  $m=$quoted.Match($Text,$state.pos)
+                  if (-not $m.Success) { Reject 'STRING' }
+                  $state.pos += $m.Length
+                  $s=$m.Value.Substring(1,$m.Length-2)
+                  $out=[System.Text.StringBuilder]::new()
+                  for ($i=0;$i -lt $s.Length;$i++) {
+                      $ch=$s[$i]
+                      if ($ch -eq [char]92) {
+                          $i++
+                          switch -CaseSensitive ([string]$s[$i]) {
+                              'u' { $ch=[char][Convert]::ToInt32($s.Substring($i+1,4),16); $i+=4 }
+                              'b' { $ch=[char]8 }
+                              'f' { $ch=[char]12 }
+                              'n' { $ch=[char]10 }
+                              'r' { $ch=[char]13 }
+                              't' { $ch=[char]9 }
+                              default { $ch=$s[$i] }
+                          }
+                      }
+                      [void]$out.Append($ch)
+                  }
+                  $decoded=$out.ToString()
+                  for ($j=0;$j -lt $decoded.Length;$j++) {
+                      if ([char]::IsHighSurrogate($decoded[$j])) {
+                          if ($j+1 -ge $decoded.Length -or -not [char]::IsLowSurrogate($decoded[$j+1])) { Reject 'UNICODE' }
+                          $j++
+                      } elseif ([char]::IsLowSurrogate($decoded[$j])) { Reject 'UNICODE' }
+                  }
+                  return $decoded
+              }
+              function ReadValue([int]$depth) {
+                  if ($depth -gt 32) { Reject 'DEPTH' }
+                  $state.nodes++
+                  if ($state.nodes -gt 8192) { Reject 'NODES' }
+                  Skip
+                  $ch=Peek
+                  if ($ch -ceq '{') {
+                      Take '{'
+                      $keys=[System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                      Skip
+                      if ((Peek) -ceq '}') { Take '}'; return }
+                      while ($true) {
+                          $key=ReadString
+                          if ($key -cnotmatch '\A[A-Za-z_][A-Za-z0-9_]{0,127}\z') { Reject 'KEY_PROFILE' }
+                          if (-not $keys.Add($key)) { Reject 'DUPLICATE_KEY' }
+                          Take ':'
+                          ReadValue ($depth+1)
+                          Skip
+                          if ((Peek) -ceq '}') { Take '}'; return }
+                          Take ','
+                      }
+                  }
+                  if ($ch -ceq '[') {
+                      Take '['
+                      Skip
+                      if ((Peek) -ceq ']') { Take ']'; return }
+                      while ($true) {
+                          ReadValue ($depth+1)
+                          Skip
+                          if ((Peek) -ceq ']') { Take ']'; return }
+                          Take ','
+                      }
+                  }
+                  if ($ch -ceq '"') { $null=ReadString; return }
+                  foreach ($literal in @('true','false','null')) {
+                      if ($Text.Length-$state.pos -ge $literal.Length -and [string]::CompareOrdinal($Text,$state.pos,$literal,0,$literal.Length) -eq 0) {
+                          $state.pos += $literal.Length
+                          return
+                      }
+                  }
+                  $m=$number.Match($Text,$state.pos)
+                  if (-not $m.Success) { Reject 'SYNTAX' }
+                  $n=$m.Value
+                  $state.pos += $m.Length
+                  # Conservative numeric profile: no exponent; 15 digits for decimals.
+                  if ($n -cmatch '[eE]' -or ($n.Contains('.') -and ($n -replace '[^0-9]','').Length -gt 15) -or ($n -replace '[^0-9]','').Length -gt 16) { Reject 'NUMBER_PROFILE' }
+                  $v=[decimal]0
+                  if (-not [decimal]::TryParse($n,[Globalization.NumberStyles]::AllowLeadingSign -bor [Globalization.NumberStyles]::AllowDecimalPoint,[Globalization.CultureInfo]::InvariantCulture,[ref]$v) -or [Math]::Abs($v) -gt [decimal]9007199254740991) { Reject 'NUMBER_PROFILE' }
+              }
+              try {
+                  $utf8=[System.Text.UTF8Encoding]::new($false,$true)
+                  if ($Text.Length -gt 65536 -or $utf8.GetByteCount($Text) -gt 65536) { Reject 'SIZE' }
+                  Skip
+                  if ((Peek) -cne '{' -and (Peek) -cne '[') { Reject 'ROOT' }
+                  ReadValue 1
+                  Skip
+                  if ($state.pos -ne $Text.Length) { Reject 'TRAILING' }
+                  return [pscustomobject]@{status='PASS_PROFILE_ONLY'}
+              } catch [System.FormatException] {
+                  return [pscustomobject]@{status='HOLD';reason=$_.Exception.Message}
+              } catch {
+                  return [pscustomobject]@{status='ERROR'}
+              }
+          }
+          
+          
+          # Synthetic response metadata and stream boundary. No live HTTP requests.
+          # The caller must supply independently validated response metadata and a fresh stream.
+          $ErrorActionPreference='Stop'
+          function Wait-WithinDeadline($Work,[System.Diagnostics.Stopwatch]$Clock,[int]$LimitMs) {
+              $remaining=$LimitMs-$Clock.ElapsedMilliseconds
+              if ($remaining -le 0) { throw [TimeoutException]::new('DEADLINE') }
+              if (-not $Work.Wait([int]$remaining)) { throw [TimeoutException]::new('DEADLINE') }
+              if ($Clock.ElapsedMilliseconds -ge $LimitMs) { throw [TimeoutException]::new('DEADLINE') }
+              return $Work.GetAwaiter().GetResult()
+          }
+          function Inspect-SyntheticResponse($Meta,[System.IO.Stream]$Stream,[int]$LimitMs=10000) {
+              $clock=[System.Diagnostics.Stopwatch]::StartNew()
+              $limit=65536
+              $memory=$null
+              $cancel=$null
+              try {
+                  if ($Meta.status -isnot [int] -or $Meta.status -ne 200) { throw [FormatException]::new('HTTP_STATUS') }
+                  if ($Meta.media -isnot [string] -or $Meta.media -notmatch '\Aapplication/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*\z') { throw [FormatException]::new('MEDIA_TYPE') }
+                  if ($Meta.coding -isnot [array] -or $Meta.coding.Length -ne 0) { throw [FormatException]::new('CONTENT_ENCODING') }
+                  if ($null -ne $Meta.length -and (($Meta.length -isnot [int] -and $Meta.length -isnot [long]) -or $Meta.length -lt 1 -or $Meta.length -gt $limit)) { throw [FormatException]::new('DECLARED_SIZE') }
+                  if ($null -eq $Stream -or -not $Stream.CanRead -or $LimitMs -lt 1 -or $LimitMs -gt 30000) { throw [FormatException]::new('INPUT_BOUNDARY') }
+                  $memory=[System.IO.MemoryStream]::new()
+                  $cancel=[System.Threading.CancellationTokenSource]::new()
+                  $cancel.CancelAfter($LimitMs)
+                  $buffer=New-Object byte[] 4096
+                  while ($true) {
+                      if ($clock.ElapsedMilliseconds -ge $LimitMs) { throw [TimeoutException]::new('DEADLINE') }
+                      $count=[int][Math]::Min($buffer.Length,$limit+1-$memory.Length)
+                      $task=$Stream.ReadAsync($buffer,0,$count,$cancel.Token)
+                      $n=Wait-WithinDeadline $task $clock $LimitMs
+                      if ($n -isnot [int] -or $n -lt 0 -or $n -gt $count) { throw [FormatException]::new('READ_COUNT') }
+                      if ($n -eq 0) { break }
+                      if ($memory.Length+$n -gt $limit) { throw [FormatException]::new('BODY_SIZE') }
+                      $memory.Write($buffer,0,$n)
+                  }
+                  $bytes=$memory.ToArray()
+                  if ($bytes.Length -eq 0 -or ($null -ne $Meta.length -and $bytes.Length -ne $Meta.length)) { throw [FormatException]::new('LENGTH_MISMATCH') }
+                  if ($bytes.Length -ge 3 -and $bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191) { throw [FormatException]::new('BOM') }
+                  try { $text=[System.Text.UTF8Encoding]::new($false,$true).GetString($bytes) }
+                  catch { throw [FormatException]::new('UTF8') }
+                  $profile=Test-StrictJsonText $text
+                  if ($profile.status -ceq 'ERROR') { throw [InvalidOperationException]::new('PROFILE_ERROR') }
+                  if ($profile.status -cne 'PASS_PROFILE_ONLY') { throw [FormatException]::new('RAW_PROFILE') }
+                  if (-not $text.TrimStart([char[]]@(32,9,10,13)).StartsWith('{',[StringComparison]::Ordinal)) { throw [FormatException]::new('OBJECT_ROOT') }
+                  $parsed=ConvertFrom-Json -InputObject $text
+                  if ($parsed -isnot [pscustomobject]) { throw [FormatException]::new('OBJECT_ROOT') }
+                  if ($clock.ElapsedMilliseconds -ge $LimitMs) { throw [TimeoutException]::new('DEADLINE') }
+                  return [pscustomobject]@{status='PASS_BOUNDARY_ONLY';value=$parsed;bytes=$bytes.Length}
+              } catch [FormatException] { return [pscustomobject]@{status='HOLD';reason=$_.Exception.Message} }
+              catch [TimeoutException] { return [pscustomobject]@{status='HOLD';reason='DEADLINE'} }
+              catch { return [pscustomobject]@{status='ERROR'} }
+              finally {
+                  if ($null -ne $cancel) { $cancel.Dispose() }
+                  if ($null -ne $memory) { $memory.Dispose() }
+              }
+          }
+          function New-BodyCase([string]$Id,[byte[]]$Bytes,[string]$Want,[string]$Reason='') {
+              return [pscustomobject]@{id=$Id;data=$Bytes;want=$Want;reason=$Reason;meta=[pscustomobject]@{status=[int]200;media='application/json';coding=@();length=$Bytes.Length}}
+          }
+          $enc=[System.Text.UTF8Encoding]::new($false,$true)
+          $good=$enc.GetBytes('{"ok":true}')
+          $cases=@(
+              (New-BodyCase 'valid' $good 'PASS_BOUNDARY_ONLY'),
+              (New-BodyCase 'utf8_multibyte' ($enc.GetBytes(('{"a":"'+[char]233+'"}'))) 'PASS_BOUNDARY_ONLY'),
+              (New-BodyCase 'no_length' $good 'PASS_BOUNDARY_ONLY'),
+              (New-BodyCase 'media_charset' $good 'PASS_BOUNDARY_ONLY'),
+              (New-BodyCase 'media_case' $good 'PASS_BOUNDARY_ONLY'),
+              (New-BodyCase 'redirect' $good 'HOLD' 'HTTP_STATUS'),
+              (New-BodyCase 'partial' $good 'HOLD' 'HTTP_STATUS'),
+              (New-BodyCase 'status_string' $good 'HOLD' 'HTTP_STATUS'),
+              (New-BodyCase 'error_status' $good 'HOLD' 'HTTP_STATUS'),
+              (New-BodyCase 'html' $good 'HOLD' 'MEDIA_TYPE'),
+              (New-BodyCase 'missing_media' $good 'HOLD' 'MEDIA_TYPE'),
+              (New-BodyCase 'multi_media' $good 'HOLD' 'MEDIA_TYPE'),
+              (New-BodyCase 'wrong_charset' $good 'HOLD' 'MEDIA_TYPE'),
+              (New-BodyCase 'unknown_param' $good 'HOLD' 'MEDIA_TYPE'),
+              (New-BodyCase 'compressed' $good 'HOLD' 'CONTENT_ENCODING'),
+              (New-BodyCase 'coding_scalar' $good 'HOLD' 'CONTENT_ENCODING'),
+              (New-BodyCase 'length_string' $good 'HOLD' 'DECLARED_SIZE'),
+              (New-BodyCase 'length_negative' $good 'HOLD' 'DECLARED_SIZE'),
+              (New-BodyCase 'length_over' $good 'HOLD' 'DECLARED_SIZE'),
+              (New-BodyCase 'length_short' $good 'HOLD' 'LENGTH_MISMATCH'),
+              (New-BodyCase 'length_long' $good 'HOLD' 'LENGTH_MISMATCH'),
+              (New-BodyCase 'empty' ([byte[]]@()) 'HOLD' 'LENGTH_MISMATCH'),
+              (New-BodyCase 'size_limit' ($enc.GetBytes(('{"a":"'+('x'*65528)+'"}'))) 'PASS_BOUNDARY_ONLY'),
+              (New-BodyCase 'actual_over' ($enc.GetBytes(('{"a":"'+('x'*65529)+'"}'))) 'HOLD' 'BODY_SIZE'),
+              (New-BodyCase 'utf8_invalid' ([byte[]]@(123,34,97,34,58,34,255,34,125)) 'HOLD' 'UTF8'),
+              (New-BodyCase 'utf8_overlong' ([byte[]]@(123,34,97,34,58,34,192,175,34,125)) 'HOLD' 'UTF8'),
+              (New-BodyCase 'utf8_truncated' ([byte[]]@(123,34,97,34,58,34,226,130)) 'HOLD' 'UTF8'),
+              (New-BodyCase 'utf8_surrogate' ([byte[]]@(123,34,97,34,58,34,237,160,128,34,125)) 'HOLD' 'UTF8'),
+              (New-BodyCase 'bom' ([byte[]](@(239,187,191)+$good)) 'HOLD' 'BOM'),
+              (New-BodyCase 'duplicate' ($enc.GetBytes('{"ok":false,"ok":true}')) 'HOLD' 'RAW_PROFILE'),
+              (New-BodyCase 'escaped_duplicate' ($enc.GetBytes('{"ok":false,"\u006fk":true}')) 'HOLD' 'RAW_PROFILE'),
+              (New-BodyCase 'array_root' ($enc.GetBytes('[]')) 'HOLD' 'OBJECT_ROOT'),
+              (New-BodyCase 'trailing' ($enc.GetBytes('{}x')) 'HOLD' 'RAW_PROFILE')
+          )
+          foreach ($c in $cases) {
+              switch ($c.id) {
+                  'no_length' {$c.meta.length=$null}
+                  'media_charset' {$c.meta.media='application/json; charset="UTF-8"'}
+                  'media_case' {$c.meta.media='Application/JSON'}
+                  'redirect' {$c.meta.status=302}
+                  'partial' {$c.meta.status=206}
+                  'status_string' {$c.meta.status='200'}
+                  'error_status' {$c.meta.status=503}
+                  'html' {$c.meta.media='text/html'}
+                  'missing_media' {$c.meta.media=$null}
+                  'multi_media' {$c.meta.media=@('application/json','text/html')}
+                  'wrong_charset' {$c.meta.media='application/json; charset=utf-16'}
+                  'unknown_param' {$c.meta.media='application/json; x=1'}
+                  'compressed' {$c.meta.coding=@('gzip')}
+                  'coding_scalar' {$c.meta.coding=''}
+                  'length_string' {$c.meta.length='11'}
+                  'length_negative' {$c.meta.length=-1}
+                  'length_over' {$c.meta.length=65537}
+                  'length_short' {$c.meta.length=$good.Length-1}
+                  'length_long' {$c.meta.length=$good.Length+1}
+                  'empty' {$c.meta.length=$null}
+                  'actual_over' {$c.meta.length=$null}
+              }
+          }
+          $passed=0
+          foreach ($c in $cases) {
+              $stream=[System.IO.MemoryStream]::new([byte[]]$c.data,$false)
+              try {
+                  $r=Inspect-SyntheticResponse $c.meta $stream
+                  $valid=($r.status -ceq $c.want -and ($c.want -cne 'HOLD' -or $r.reason -ceq $c.reason))
+                  if ($c.id -ceq 'valid') { $valid=$valid -and $r.value.ok -is [bool] -and $r.value.ok }
+                  if ($valid) { $passed++; Write-Output ('PASS_BODY '+$c.id) }
+                  else { Write-Output ('FAIL_BODY '+$c.id+' expected='+$c.want+':'+$c.reason+' actual='+$r.status+':'+$r.reason) }
+              } finally { $stream.Dispose() }
+          }
+          Write-Output ('BODY_BOUNDARY passed='+$passed+' total='+$cases.Count)
+          if ($cases.Count -ne 33 -or $passed -ne 33) { throw 'BODY_BOUNDARY_FAILED' }
+          # Test the wait primitive independently, without assuming a real socket cancels.
+          $waitPassed=0
+          $completed=[System.Threading.Tasks.TaskCompletionSource[int]]::new()
+          $completed.SetResult(7)
+          if ((Wait-WithinDeadline $completed.Task ([System.Diagnostics.Stopwatch]::StartNew()) 5000) -eq 7) { $waitPassed++; Write-Output 'PASS_WAIT completed' }
+          $pending=[System.Threading.Tasks.TaskCompletionSource[int]]::new()
+          try { $null=Wait-WithinDeadline $pending.Task ([System.Diagnostics.Stopwatch]::StartNew()) 50 }
+          catch [TimeoutException] { $waitPassed++; Write-Output 'PASS_WAIT pending_deadline' }
+          $expired=[System.Diagnostics.Stopwatch]::StartNew()
+          try { $null=Wait-WithinDeadline $completed.Task $expired 0 }
+          catch [TimeoutException] { $waitPassed++; Write-Output 'PASS_WAIT expired_deadline' }
+          $failed=[System.Threading.Tasks.TaskCompletionSource[int]]::new()
+          $failed.SetException([InvalidOperationException]::new('SYNTHETIC_FAULT'))
+          try { $null=Wait-WithinDeadline $failed.Task ([System.Diagnostics.Stopwatch]::StartNew()) 5000 }
+          catch { $waitPassed++; Write-Output 'PASS_WAIT fault_not_success' }
+          Write-Output ('WAIT_BOUNDARY passed='+$waitPassed+' total=4')
+          if ($waitPassed -ne 4) { throw 'WAIT_BOUNDARY_FAILED' }
