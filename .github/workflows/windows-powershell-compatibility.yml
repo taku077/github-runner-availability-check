@@ -2223,3 +2223,359 @@ jobs:
           }
           Write-Output ('LOOPBACK passed='+$passed+' total='+$expected.Count)
           if($passed -ne 12 -or $expected.Count -ne 12){throw 'LOOPBACK_FAILED'}
+      - name: Validate shared deadline and framing
+        shell: powershell
+        run: |
+          # Standalone synthetic JSON profile check. No network or filesystem operations.
+          # Input is already decoded text; strict UTF-8 HTTP decoding is a separate boundary.
+          function Test-StrictJsonText([string]$Text) {
+              $ErrorActionPreference='Stop'
+              $state=@{pos=0; nodes=0}
+              function Reject([string]$code) { throw [System.FormatException]::new($code) }
+              function Peek { if ($state.pos -ge $Text.Length) { return '' }; return [string]$Text[$state.pos] }
+              function Skip {
+                  while ($state.pos -lt $Text.Length -and @(32,9,10,13) -contains [int][char]$Text[$state.pos]) { $state.pos++ }
+              }
+              function Take([string]$expected) {
+                  Skip
+                  if ((Peek) -cne $expected) { Reject 'SYNTAX' }
+                  $state.pos++
+              }
+              $timeout=[TimeSpan]::FromMilliseconds(200)
+              $quoted=[regex]::new('\G"(?:[^"\\\x00-\x1F]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"',[System.Text.RegularExpressions.RegexOptions]::CultureInvariant,$timeout)
+              $number=[regex]::new('\G-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?',[System.Text.RegularExpressions.RegexOptions]::CultureInvariant,$timeout)
+              function ReadString {
+                  Skip
+                  $m=$quoted.Match($Text,$state.pos)
+                  if (-not $m.Success) { Reject 'STRING' }
+                  $state.pos += $m.Length
+                  $s=$m.Value.Substring(1,$m.Length-2)
+                  $out=[System.Text.StringBuilder]::new()
+                  for ($i=0;$i -lt $s.Length;$i++) {
+                      $ch=$s[$i]
+                      if ($ch -eq [char]92) {
+                          $i++
+                          switch -CaseSensitive ([string]$s[$i]) {
+                              'u' { $ch=[char][Convert]::ToInt32($s.Substring($i+1,4),16); $i+=4 }
+                              'b' { $ch=[char]8 }
+                              'f' { $ch=[char]12 }
+                              'n' { $ch=[char]10 }
+                              'r' { $ch=[char]13 }
+                              't' { $ch=[char]9 }
+                              default { $ch=$s[$i] }
+                          }
+                      }
+                      [void]$out.Append($ch)
+                  }
+                  $decoded=$out.ToString()
+                  for ($j=0;$j -lt $decoded.Length;$j++) {
+                      if ([char]::IsHighSurrogate($decoded[$j])) {
+                          if ($j+1 -ge $decoded.Length -or -not [char]::IsLowSurrogate($decoded[$j+1])) { Reject 'UNICODE' }
+                          $j++
+                      } elseif ([char]::IsLowSurrogate($decoded[$j])) { Reject 'UNICODE' }
+                  }
+                  return $decoded
+              }
+              function ReadValue([int]$depth) {
+                  if ($depth -gt 32) { Reject 'DEPTH' }
+                  $state.nodes++
+                  if ($state.nodes -gt 8192) { Reject 'NODES' }
+                  Skip
+                  $ch=Peek
+                  if ($ch -ceq '{') {
+                      Take '{'
+                      $keys=[System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                      Skip
+                      if ((Peek) -ceq '}') { Take '}'; return }
+                      while ($true) {
+                          $key=ReadString
+                          if ($key -cnotmatch '\A[A-Za-z_][A-Za-z0-9_]{0,127}\z') { Reject 'KEY_PROFILE' }
+                          if (-not $keys.Add($key)) { Reject 'DUPLICATE_KEY' }
+                          Take ':'
+                          ReadValue ($depth+1)
+                          Skip
+                          if ((Peek) -ceq '}') { Take '}'; return }
+                          Take ','
+                      }
+                  }
+                  if ($ch -ceq '[') {
+                      Take '['
+                      Skip
+                      if ((Peek) -ceq ']') { Take ']'; return }
+                      while ($true) {
+                          ReadValue ($depth+1)
+                          Skip
+                          if ((Peek) -ceq ']') { Take ']'; return }
+                          Take ','
+                      }
+                  }
+                  if ($ch -ceq '"') { $null=ReadString; return }
+                  foreach ($literal in @('true','false','null')) {
+                      if ($Text.Length-$state.pos -ge $literal.Length -and [string]::CompareOrdinal($Text,$state.pos,$literal,0,$literal.Length) -eq 0) {
+                          $state.pos += $literal.Length
+                          return
+                      }
+                  }
+                  $m=$number.Match($Text,$state.pos)
+                  if (-not $m.Success) { Reject 'SYNTAX' }
+                  $n=$m.Value
+                  $state.pos += $m.Length
+                  # Conservative numeric profile: no exponent; 15 digits for decimals.
+                  if ($n -cmatch '[eE]' -or ($n.Contains('.') -and ($n -replace '[^0-9]','').Length -gt 15) -or ($n -replace '[^0-9]','').Length -gt 16) { Reject 'NUMBER_PROFILE' }
+                  $v=[decimal]0
+                  if (-not [decimal]::TryParse($n,[Globalization.NumberStyles]::AllowLeadingSign -bor [Globalization.NumberStyles]::AllowDecimalPoint,[Globalization.CultureInfo]::InvariantCulture,[ref]$v) -or [Math]::Abs($v) -gt [decimal]9007199254740991) { Reject 'NUMBER_PROFILE' }
+              }
+              try {
+                  $utf8=[System.Text.UTF8Encoding]::new($false,$true)
+                  if ($Text.Length -gt 65536 -or $utf8.GetByteCount($Text) -gt 65536) { Reject 'SIZE' }
+                  Skip
+                  if ((Peek) -cne '{' -and (Peek) -cne '[') { Reject 'ROOT' }
+                  ReadValue 1
+                  Skip
+                  if ($state.pos -ne $Text.Length) { Reject 'TRAILING' }
+                  return [pscustomobject]@{status='PASS_PROFILE_ONLY'}
+              } catch [System.FormatException] {
+                  return [pscustomobject]@{status='HOLD';reason=$_.Exception.Message}
+              } catch {
+                  return [pscustomobject]@{status='ERROR'}
+              }
+          }
+          
+          
+          # Synthetic response metadata and stream boundary. No live HTTP requests.
+          # The caller must supply independently validated response metadata and a fresh stream.
+          $ErrorActionPreference='Stop'
+          function Wait-WithinDeadline($Work,[System.Diagnostics.Stopwatch]$Clock,[int]$LimitMs) {
+              $remaining=$LimitMs-$Clock.ElapsedMilliseconds
+              if ($remaining -le 0) { throw [TimeoutException]::new('DEADLINE') }
+              if (-not $Work.Wait([int]$remaining)) { throw [TimeoutException]::new('DEADLINE') }
+              if ($Clock.ElapsedMilliseconds -ge $LimitMs) { throw [TimeoutException]::new('DEADLINE') }
+              return $Work.GetAwaiter().GetResult()
+          }
+          function Inspect-SyntheticResponse($Meta,[System.IO.Stream]$Stream,[int]$LimitMs=10000,[System.Diagnostics.Stopwatch]$clock) {
+              if ($null -eq $clock) { $clock=[System.Diagnostics.Stopwatch]::StartNew() }
+              $limit=65536
+              $memory=$null
+              $cancel=$null
+              try {
+                  if ($Meta.status -isnot [int] -or $Meta.status -ne 200) { throw [FormatException]::new('HTTP_STATUS') }
+                  if ($Meta.media -isnot [string] -or $Meta.media -notmatch '\Aapplication/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*\z') { throw [FormatException]::new('MEDIA_TYPE') }
+                  if ($Meta.coding -isnot [array] -or $Meta.coding.Length -ne 0) { throw [FormatException]::new('CONTENT_ENCODING') }
+                  if ($null -ne $Meta.length -and (($Meta.length -isnot [int] -and $Meta.length -isnot [long]) -or $Meta.length -lt 1 -or $Meta.length -gt $limit)) { throw [FormatException]::new('DECLARED_SIZE') }
+                  if ($null -eq $Stream -or -not $Stream.CanRead -or $LimitMs -lt 1 -or $LimitMs -gt 30000) { throw [FormatException]::new('INPUT_BOUNDARY') }
+                  $memory=[System.IO.MemoryStream]::new()
+                  $cancel=[System.Threading.CancellationTokenSource]::new()
+                  $remaining=$LimitMs-$clock.ElapsedMilliseconds
+                  if ($remaining -le 0) { throw [TimeoutException]::new('DEADLINE') }
+                  $cancel.CancelAfter([int]$remaining)
+                  $buffer=New-Object byte[] 4096
+                  while ($true) {
+                      if ($clock.ElapsedMilliseconds -ge $LimitMs) { throw [TimeoutException]::new('DEADLINE') }
+                      $count=[int][Math]::Min($buffer.Length,$limit+1-$memory.Length)
+                      $task=$Stream.ReadAsync($buffer,0,$count,$cancel.Token)
+                      $n=Wait-WithinDeadline $task $clock $LimitMs
+                      if ($n -isnot [int] -or $n -lt 0 -or $n -gt $count) { throw [FormatException]::new('READ_COUNT') }
+                      if ($n -eq 0) { break }
+                      if ($memory.Length+$n -gt $limit) { throw [FormatException]::new('BODY_SIZE') }
+                      $memory.Write($buffer,0,$n)
+                  }
+                  $bytes=$memory.ToArray()
+                  if ($bytes.Length -eq 0 -or ($null -ne $Meta.length -and $bytes.Length -ne $Meta.length)) { throw [FormatException]::new('LENGTH_MISMATCH') }
+                  if ($bytes.Length -ge 3 -and $bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191) { throw [FormatException]::new('BOM') }
+                  try { $text=[System.Text.UTF8Encoding]::new($false,$true).GetString($bytes) }
+                  catch { throw [FormatException]::new('UTF8') }
+                  $profile=Test-StrictJsonText $text
+                  if ($profile.status -ceq 'ERROR') { throw [InvalidOperationException]::new('PROFILE_ERROR') }
+                  if ($profile.status -cne 'PASS_PROFILE_ONLY') { throw [FormatException]::new('RAW_PROFILE') }
+                  if (-not $text.TrimStart([char[]]@(32,9,10,13)).StartsWith('{',[StringComparison]::Ordinal)) { throw [FormatException]::new('OBJECT_ROOT') }
+                  $parsed=ConvertFrom-Json -InputObject $text
+                  if ($parsed -isnot [pscustomobject]) { throw [FormatException]::new('OBJECT_ROOT') }
+                  if ($clock.ElapsedMilliseconds -ge $LimitMs) { throw [TimeoutException]::new('DEADLINE') }
+                  return [pscustomobject]@{status='PASS_BOUNDARY_ONLY';value=$parsed;bytes=$bytes.Length}
+              } catch [FormatException] { return [pscustomobject]@{status='HOLD';reason=$_.Exception.Message} }
+              catch [TimeoutException] { return [pscustomobject]@{status='HOLD';reason='DEADLINE'} }
+              catch { return [pscustomobject]@{status='ERROR';reason=$_.Exception.GetBaseException().GetType().Name} }
+              finally {
+                  if ($null -ne $cancel) { $cancel.Dispose() }
+                  if ($null -ne $memory) { $memory.Dispose() }
+              }
+          }
+          
+          # Isolated loopback only. No external address or account data.
+          Add-Type -AssemblyName System.Net.Http
+          function Invoke-LocalProbe([string]$Case) {
+              $listener=$null; $peer=$null; $wire=$null; $handler=$null; $client=$null
+              $req=$null; $reply=$null; $inputStream=$null; $cts=$null
+              $out=[ordered]@{status='ERROR';reason='SETUP';requestOk=$false;extraConnection=$false;peerClosed=$false;elapsedMs=0;headersObserved='';stage='setup'}
+              $clock=[System.Diagnostics.Stopwatch]::StartNew()
+              $crlf=[string][char]13+[char]10
+              $budget=6000
+              if($Case -in @('header_stall','body_stall','shared_stall')){$budget=1800}
+              try {
+                  $listener=[System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback,0)
+                  $listener.Start(2)
+                  $port=([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+                  $uri=[uri]('http://127.0.0.1:'+$port+'/probe')
+                  $handler=[System.Net.Http.HttpClientHandler]::new()
+                  $handler.AllowAutoRedirect=$false
+                  $handler.UseProxy=$false
+                  $handler.UseCookies=$false
+                  $handler.UseDefaultCredentials=$false
+                  $handler.Credentials=$null
+                  $handler.PreAuthenticate=$false
+                  $handler.AutomaticDecompression=[System.Net.DecompressionMethods]::None
+                  $handler.MaxResponseHeadersLength=16
+                  $client=[System.Net.Http.HttpClient]::new($handler)
+                  $client.Timeout=[TimeSpan]::FromSeconds(12)
+                  $cts=[System.Threading.CancellationTokenSource]::new()
+                  $remaining=$budget-$clock.ElapsedMilliseconds
+                  if($remaining -le 0){throw [TimeoutException]::new('DEADLINE')}
+                  $cts.CancelAfter([int]$remaining)
+                  $req=[System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get,$uri)
+                  $req.Headers.ConnectionClose=$true
+                  $req.Version=[version]'1.1'
+                  $accept=$listener.AcceptTcpClientAsync()
+                  $out.stage='accept'
+                  $task=$client.SendAsync($req,[System.Net.Http.HttpCompletionOption]::ResponseHeadersRead,$cts.Token)
+                  $peer=Wait-WithinDeadline $accept $clock $budget
+                  $peer.ReceiveTimeout=3000
+                  $peer.SendTimeout=3000
+                  $wire=$peer.GetStream()
+                  $wire.ReadTimeout=3000
+                  $wire.WriteTimeout=3000
+                  $out.stage='request'
+                  $requestText=[System.Text.StringBuilder]::new()
+                  for($i=0;$i -lt 8192;$i++){
+                      $n=$wire.ReadByte()
+                      if($n -lt 0){throw 'REQUEST_EOF'}
+                      [void]$requestText.Append([char]$n)
+                      if($requestText.ToString().EndsWith($crlf+$crlf)){break}
+                  }
+                  $requestString=$requestText.ToString()
+                  $out.requestOk=($requestString.StartsWith('GET /probe HTTP/1.1'+$crlf,[StringComparison]::Ordinal) -and $requestString.EndsWith($crlf+$crlf) -and $requestString -notmatch '(?im)^(Authorization|Proxy-Authorization|Cookie):')
+                  if(-not $out.requestOk){throw 'REQUEST_BOUNDARY'}
+                  $utf=[System.Text.UTF8Encoding]::new($false,$true)
+                  $payload=$utf.GetBytes('{"ok":true}')
+                  $status='200 OK'; $type='application/json'; $extra=''; $length=$payload.Length
+                  $sendLength=$true; $keepOpen=$false; $noHeaders=$false
+                  switch($Case){
+                      'valid' {}
+                      'invalid_utf8' {$payload=[byte[]]@(123,34,97,34,58,34,255,34,125);$length=$payload.Length}
+                      'duplicate_json' {$payload=$utf.GetBytes('{"ok":false,"ok":true}');$length=$payload.Length}
+                      'redirect' {$status='302 Found';$extra='Location: http://127.0.0.1:'+$port+'/redirected'+$crlf}
+                      'partial' {$status='206 Partial Content'}
+                      'html' {$type='text/html'}
+                      'compressed' {$extra='Content-Encoding: gzip'+$crlf}
+                      'chunked' {$sendLength=$false;$extra='Transfer-Encoding: chunked'+$crlf;$payload=$utf.GetBytes('b'+$crlf+'{"ok":true}'+$crlf+'0'+$crlf+$crlf)}
+                      'truncated' {$length=$payload.Length+20}
+                      'body_stall' {$length=$payload.Length+20;$keepOpen=$true}
+                      'header_stall' {$noHeaders=$true;$keepOpen=$true}
+                      'declared_over' {$length=65537}
+                      'duplicate_type' {$extra='Content-Type: text/html'+$crlf}
+                      'duplicate_length' {$extra='Content-Length: '+$length+$crlf}
+                      'conflict_first' {$extra='Content-Length: '+($length+20)+$crlf}
+                      'conflict_last' {$extra='Content-Length: '+$length+$crlf;$length+=20}
+                      'negative_length' {$length=-1}
+                      'transfer_and_length' {$extra='Transfer-Encoding: chunked'+$crlf;$payload=$utf.GetBytes('b'+$crlf+'{"ok":true}'+$crlf+'0'+$crlf+$crlf)}
+                      'shared_stall' {$length=$payload.Length+20;$keepOpen=$true;Start-Sleep -Milliseconds 700}
+                      'no_length' {$sendLength=$false}
+                      default {throw 'UNKNOWN_CASE'}
+                  }
+                  $out.stage='send_fixture'
+                  if(-not $noHeaders){
+                      $head='HTTP/1.1 '+$status+$crlf+'Content-Type: '+$type+$crlf+'Connection: close'+$crlf+$extra
+                      if($sendLength){$head+='Content-Length: '+$length+$crlf}
+                      $head+=$crlf
+                      $hb=[System.Text.Encoding]::ASCII.GetBytes($head)
+                      $wire.Write($hb,0,$hb.Length)
+                      $wire.Write($payload,0,$payload.Length)
+                      $wire.Flush()
+                  }
+                  if(-not $keepOpen){$peer.Client.Shutdown([System.Net.Sockets.SocketShutdown]::Send)}
+                  $out.stage='headers'
+                  $reply=Wait-WithinDeadline $task $clock $budget
+                  $out.stage='metadata'
+                  $media=@()
+                  if($reply.Content.Headers.Contains('Content-Type')){$media=@($reply.Content.Headers.GetValues('Content-Type'))}
+                  $lengthValues=@()
+                  if($reply.Content.Headers.Contains('Content-Length')){$lengthValues=@($reply.Content.Headers.GetValues('Content-Length'))}
+                  $transfer=@($reply.Headers.TransferEncoding)
+                  $out.headersObserved=('type='+$media.Count+';length='+$lengthValues.Count+';transfer='+$transfer.Count)
+                  if($media.Count -ne 1 -or $lengthValues.Count -gt 1 -or $transfer.Count -ne 0){
+                      $out.status='HOLD';$out.reason='HEADER_PROFILE'
+                  }else{
+                      $meta=[pscustomobject]@{status=[int]$reply.StatusCode;media=[string]$media[0];coding=@($reply.Content.Headers.ContentEncoding);length=$reply.Content.Headers.ContentLength}
+                      if($meta.status -ne 200){$out.status='HOLD';$out.reason='HTTP_STATUS'}
+                      elseif($meta.coding.Count -ne 0){$out.status='HOLD';$out.reason='CONTENT_ENCODING'}
+                      elseif($null -ne $meta.length -and $meta.length -gt 65536){$out.status='HOLD';$out.reason='DECLARED_SIZE'}
+                      else{
+                          $out.stage='body'
+                          $inputStream=Wait-WithinDeadline ($reply.Content.ReadAsStreamAsync()) $clock $budget
+                          $r=Inspect-SyntheticResponse $meta $inputStream $budget $clock
+                          $out.status=$r.status
+                          $out.reason=$r.reason
+                          if($out.status -ceq 'PASS_BOUNDARY_ONLY' -and ($r.value.ok -isnot [bool] -or -not $r.value.ok)){$out.status='ERROR';$out.reason='VALUE'}
+                      }
+                  }
+              }catch [TimeoutException]{$out.status='HOLD';$out.reason='TRANSPORT_DEADLINE'}
+              catch{
+                  $out.status='ERROR'
+                  $out.reason=$_.Exception.GetBaseException().GetType().Name
+              }finally{
+                  $out.decisionMs=$clock.ElapsedMilliseconds
+                  if($out.status -ceq 'PASS_BOUNDARY_ONLY' -and $out.decisionMs -ge $budget){$out.status='HOLD';$out.reason='TRANSPORT_DEADLINE'}
+                  # Disposal is not treated as proof of peer termination; observe independently.
+                  if($null -ne $cts){try{$cts.Cancel()}catch{}}
+                  if($null -ne $inputStream){try{$inputStream.Dispose()}catch{}}
+                  if($null -ne $reply){try{$reply.Dispose()}catch{}}
+                  if($null -ne $req){try{$req.Dispose()}catch{}}
+                  if($null -ne $client){try{$client.Dispose()}catch{}}
+                  if($null -ne $handler){try{$handler.Dispose()}catch{}}
+                  if($null -ne $cts){try{$cts.Dispose()}catch{}}
+                  if($null -ne $peer){
+                      try{
+                          $out.peerClosed=($peer.Client.Poll(1000000,[System.Net.Sockets.SelectMode]::SelectRead) -and $peer.Available -eq 0)
+                      }catch{}
+                      try{$peer.Dispose()}catch{}
+                  }
+                  if($null -ne $listener){
+                      try{$out.extraConnection=$listener.Pending()}catch{$out.extraConnection=$true}
+                      $listener.Stop()
+                  }
+                  $out.elapsedMs=$clock.ElapsedMilliseconds
+              }
+              return [pscustomobject]$out
+          }
+          # Malformed framing tests distinguish rejection from normalization observations.
+          $expect=[ordered]@{
+              valid='PASS'
+              no_length='PASS'
+              redirect='NONPASS'
+              header_stall='DEADLINE'
+              body_stall='DEADLINE'
+              shared_stall='DEADLINE'
+              truncated='NONPASS'
+              conflict_first='NONPASS'
+              conflict_last='NONPASS'
+              negative_length='NONPASS'
+              transfer_and_length='NONPASS'
+          }
+          $passed=0
+          foreach($id in $expect.Keys){
+              $r=Invoke-LocalProbe $id
+              $ok=$r.requestOk -and -not $r.extraConnection -and $r.elapsedMs -lt 10000
+              $want=$expect[$id]
+              if($want -ceq 'PASS'){$ok=$ok -and $r.status -ceq 'PASS_BOUNDARY_ONLY'}
+              elseif($want -ceq 'DEADLINE'){
+                  $ok=$ok -and $r.status -in @('HOLD','ERROR') -and $r.stage -in @('headers','body') -and $r.decisionMs -ge 700 -and $r.decisionMs -lt 3000
+              }else{$ok=$ok -and $r.status -in @('HOLD','ERROR') -and $r.stage -in @('headers','metadata','body')}
+              if($ok){$passed++;Write-Output ('PASS_FRAME '+$id)}else{Write-Output ('FAIL_FRAME '+$id)}
+              Write-Output ('FRAME_RESULT '+$id+' status='+$r.status+' reason='+$r.reason+' stage='+$r.stage+' decisionMs='+$r.decisionMs+' elapsedMs='+$r.elapsedMs+' peerClosed='+$r.peerClosed+' extra='+$r.extraConnection+' headers='+$r.headersObserved)
+          }
+          foreach($id in @('duplicate_type','duplicate_length')){
+              $r=Invoke-LocalProbe $id
+              Write-Output ('FRAME_OBSERVATION '+$id+' status='+$r.status+' reason='+$r.reason+' headers='+$r.headersObserved)
+              if(-not $r.requestOk -or $r.extraConnection){throw 'OBSERVATION_SCOPE'}
+          }
+          Write-Output ('FRAME_BOUNDARY passed='+$passed+' total='+$expect.Count)
+          if($expect.Count -ne 11 -or $passed -ne 11){throw 'FRAME_BOUNDARY_FAILED'}
