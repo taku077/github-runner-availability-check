@@ -2702,3 +2702,227 @@ jobs:
           }
           Write-Output ('CURL_COMPARISON passed='+$passed+' total='+$ids.Count)
           if($passed -ne 13 -or $ids.Count -ne 13){throw 'CURL_COMPARISON_FAILED'}
+      - name: Validate bounded curl capture and stdin fixture
+        if: ${{ !cancelled() }}
+        shell: powershell
+        run: |
+          # Synthetic local HTTP framing comparison only; no credentials or external network.
+          $ErrorActionPreference='Stop'
+          $curl=Join-Path $env:SystemRoot 'System32\curl.exe'
+          if(-not [IO.File]::Exists($curl)){throw 'SYSTEM_CURL_MISSING'}
+          $version=@(& $curl --disable --version)
+          if($LASTEXITCODE -ne 0 -or $version.Count -lt 1){throw 'CURL_VERSION_FAILED'}
+          Write-Output ('CURL_VERSION '+$version[0])
+          function Inspect-HeaderCapture([byte[]]$capture,[int]$exitCode) {
+              if($exitCode -ne 0){return 'HOLD_CURL_EXIT'}
+              if($capture.Length -gt 81920){return 'HOLD_CAPTURE_SIZE'}
+              $end=-1
+              for($i=0;$i -lt [Math]::Min(16384,$capture.Length-3);$i++){
+                  if($capture[$i] -eq 13 -and $capture[$i+1] -eq 10 -and $capture[$i+2] -eq 13 -and $capture[$i+3] -eq 10){$end=$i;break}
+              }
+              if($end -lt 0){return 'HOLD_HEADER_BOUNDARY'}
+              for($i=0;$i -lt $end;$i++){if($capture[$i] -gt 126 -or ($capture[$i] -lt 32 -and $capture[$i] -notin @(9,10,13))){return 'HOLD_HEADER_CHAR'}}
+              $head=[Text.Encoding]::ASCII.GetString($capture,0,$end)
+              $crlf=[string][char]13+[char]10
+              $lines=$head.Split(@($crlf),[StringSplitOptions]::None)
+              if($lines[0] -cnotmatch '\AHTTP/1\.[01] 200(?: [ -~]*)?\z'){return 'HOLD_STATUS'}
+              $map=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+              for($i=1;$i -lt $lines.Length;$i++){
+                  if($lines[$i] -cnotmatch '\A([!#$%&*+.^_a-zA-Z0-9|~-]+):[ \t]*([ -~\t]*)\z'){return 'HOLD_HEADER_SYNTAX'}
+                  $name=$Matches[1];$value=$Matches[2].Trim()
+                  if($map.ContainsKey($name)){return 'HOLD_DUPLICATE_HEADER'}
+                  $map.Add($name,$value)
+              }
+              if($map.ContainsKey('Transfer-Encoding') -or $map.ContainsKey('Content-Encoding')){return 'HOLD_ENCODING'}
+              if(-not $map.ContainsKey('Content-Type') -or $map['Content-Type'] -notmatch '\Aapplication/json(?:[ \t]*;[ \t]*charset=utf-8)?\z'){return 'HOLD_MEDIA'}
+              if(-not $map.ContainsKey('Content-Length') -or $map['Content-Length'] -cnotmatch '\A[0-9]{1,5}\z'){return 'HOLD_LENGTH'}
+              $n=[int]$map['Content-Length']
+              if($n -lt 1 -or $n -gt 65536 -or $capture.Length-$end-4 -ne $n){return 'HOLD_SIZE'}
+              try{$body=[Text.UTF8Encoding]::new($false,$true).GetString($capture,$end+4,$n)}catch{return 'HOLD_UTF8'}
+              if($body -cne '{"ok":true}'){return 'HOLD_FIXTURE_BODY'}
+              return 'PASS_FIXTURE_ONLY'
+          }
+          
+          function Read-BoundedPipes($Process,[Diagnostics.Stopwatch]$Clock,[int]$Deadline,[int]$OutCap,[int]$ErrCap){
+              $streams=@($Process.StandardOutput.BaseStream,$Process.StandardError.BaseStream)
+              $caps=@($OutCap,$ErrCap)
+              $buffers=New-Object 'object[]' 2
+              $buffers[0]=[byte[]]::new(4096);$buffers[1]=[byte[]]::new(4096)
+              $stores=New-Object 'object[]' 2
+              $stores[0]=[IO.MemoryStream]::new();$stores[1]=[IO.MemoryStream]::new()
+              $tasks=@($null,$null);$done=@($false,$false)
+              try{
+                  for($i=0;$i -lt 2;$i++){$tasks[$i]=$streams[$i].ReadAsync($buffers[$i],0,[Math]::Min(4096,$caps[$i]+1))}
+                  while(-not ($done[0] -and $done[1])){
+                      if($Clock.ElapsedMilliseconds -ge $Deadline){return [pscustomobject]@{status='HOLD_PIPE_DEADLINE'}}
+                      for($i=0;$i -lt 2;$i++){
+                          if($done[$i] -or -not $tasks[$i].IsCompleted){continue}
+                          $n=$tasks[$i].GetAwaiter().GetResult()
+                          if($n -eq 0){$done[$i]=$true;continue}
+                          if($stores[$i].Length+$n -gt $caps[$i]){
+                              $reason='HOLD_STDOUT_CAP';if($i -eq 1){$reason='HOLD_STDERR_CAP'}
+                              return [pscustomobject]@{status=$reason}
+                          }
+                          $stores[$i].Write($buffers[$i],0,$n)
+                          $remaining=[int]($caps[$i]+1-$stores[$i].Length)
+                          $tasks[$i]=$streams[$i].ReadAsync($buffers[$i],0,[Math]::Min(4096,$remaining))
+                      }
+                      if(-not ($done[0] -and $done[1])){Start-Sleep -Milliseconds 5}
+                  }
+                  $left=[int]($Deadline-$Clock.ElapsedMilliseconds)
+                  if($left -le 0 -or -not $Process.WaitForExit($left)){return [pscustomobject]@{status='HOLD_PIPE_DEADLINE'}}
+                  return [pscustomobject]@{status='CAPTURED';data=$stores[0].ToArray();errorBytes=$stores[1].Length;exitCode=$Process.ExitCode}
+              }finally{foreach($store in $stores){$store.Dispose()}}
+          }
+          
+          function Invoke-CurlFixture([string]$id){
+              $listener=$null;$peer=$null;$wire=$null;$proc=$null;$output=$null
+              $result=[ordered]@{status='ERROR';exitCode=-999;request=$false;extra=$true;observedCL=-1;peerClosed=$false;childExited=$false;stdinOnly=$false}
+              $clock=[Diagnostics.Stopwatch]::StartNew()
+              $crlf=[string][char]13+[char]10
+              try{
+                  $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+                  $listener.Start(2)
+                  $port=([Net.IPEndPoint]$listener.LocalEndpoint).Port
+                  $si=[Diagnostics.ProcessStartInfo]::new()
+                  $si.FileName=$curl
+                  $si.Arguments='--disable --silent --show-error --http1.1 --noproxy "*" --proto =http --max-time 4 --connect-timeout 2 --max-filesize 65536 --include --output - --header @- http://127.0.0.1:'+$port+'/probe'
+                  $si.UseShellExecute=$false;$si.CreateNoWindow=$true
+                  $si.RedirectStandardOutput=$true;$si.RedirectStandardError=$true;$si.RedirectStandardInput=$true
+                  $accept=$listener.AcceptTcpClientAsync()
+                  $proc=[Diagnostics.Process]::Start($si)
+                  $fake='SYNTHETIC_ONLY_123'
+                  $result.stdinOnly=(-not $si.Arguments.Contains($fake))
+                  $proc.StandardInput.WriteLine('Authorization: Bearer '+$fake)
+                  $proc.StandardInput.Close()
+                  if(-not $accept.Wait(3000)){throw 'ACCEPT_TIMEOUT'}
+                  $peer=$accept.GetAwaiter().GetResult()
+                  $wire=$peer.GetStream();$wire.ReadTimeout=2500;$wire.WriteTimeout=2500
+                  $req=[Text.StringBuilder]::new()
+                  for($i=0;$i -lt 8192;$i++){
+                      $b=$wire.ReadByte();if($b -lt 0){throw 'REQUEST_EOF'}
+                      [void]$req.Append([char]$b)
+                      if($req.ToString().EndsWith($crlf+$crlf)){break}
+                  }
+                  $result.request=($req.ToString().StartsWith('GET /probe HTTP/1.1'+$crlf) -and $req.ToString().EndsWith($crlf+$crlf) -and $req.ToString() -notmatch '(?im)^(Proxy-Authorization|Cookie):' -and [regex]::Matches($req.ToString(),'(?im)^Authorization: Bearer SYNTHETIC_ONLY_123\r?)
+                  if(-not $result.request){throw 'REQUEST_SCOPE'}
+                  $body='{"ok":true}';$status='200 OK';$headers=@('Content-Type: application/json','Connection: close')
+                  $cl=@('Content-Length: 11')
+                  $stall=$false
+                  switch($id){
+                      'valid' {}
+                      'stdout_cap' {}
+                      'stderr_cap' {$cl=@('Content-Length: -1')}
+                      'header_wait' {$stall=$true}
+                      'same_duplicate' {$cl=@('Content-Length: 11','content-length: 11')}
+                      'conflict_first' {$cl=@('Content-Length: 31','Content-Length: 11')}
+                      'conflict_last' {$cl=@('Content-Length: 11','Content-Length: 31')}
+                      'comma_length' {$cl=@('Content-Length: 11, 11')}
+                      'negative_length' {$cl=@('Content-Length: -1')}
+                      'no_length' {$cl=@()}
+                      'transfer_and_length' {$headers+=@('Transfer-Encoding: chunked');$body='b'+$crlf+$body+$crlf+'0'+$crlf+$crlf}
+                      'duplicate_type' {$headers+=@('Content-Type: text/html')}
+                      'encoding' {$headers+=@('Content-Encoding: gzip')}
+                      'redirect' {$status='302 Found';$headers+=@('Location: http://127.0.0.1:'+$port+'/redirected')}
+                      'truncated' {$cl=@('Content-Length: 31')}
+                      'stall' {$cl=@('Content-Length: 31');$stall=$true}
+                      default {throw 'UNKNOWN_CASE'}
+                  }
+                  $response='HTTP/1.1 '+$status+$crlf+(($headers+$cl)-join $crlf)+$crlf+$crlf+$body
+                  $bytes=[Text.Encoding]::ASCII.GetBytes($response)
+                  if($id -cne 'header_wait'){$wire.Write($bytes,0,$bytes.Length);$wire.Flush()}
+                  if(-not $stall){$peer.Client.Shutdown([Net.Sockets.SocketShutdown]::Send)}
+                  $outCap=81920;$errCap=8192;$deadline=6500
+                  if($id -ceq 'stdout_cap'){$outCap=32}
+                  if($id -ceq 'stderr_cap'){$errCap=4}
+                  if($id -ceq 'header_wait'){$deadline=1800}
+                  $capture=Read-BoundedPipes $proc $clock $deadline $outCap $errCap
+                  $result.status=$capture.status
+                  if($capture.status -ceq 'CAPTURED'){
+                      $result.exitCode=$capture.exitCode
+                      $captured=$capture.data
+                      $captureText=[Text.Encoding]::ASCII.GetString($captured)
+                      $result.observedCL=[regex]::Matches($captureText,'(?im)^Content-Length:').Count
+                      $result.status=Inspect-HeaderCapture $captured $result.exitCode
+                  }
+                  $result.extra=$listener.Pending()
+                  try{$result.peerClosed=($peer.Client.Poll(1000000,[Net.Sockets.SelectMode]::SelectRead) -and $peer.Available -eq 0)}catch{}
+              }catch{$result.status='ERROR_'+$_.Exception.GetBaseException().GetType().Name}
+              finally{
+                  if($null -ne $proc){try{if(-not $proc.HasExited){$proc.Kill();$null=$proc.WaitForExit(2000)}}catch{};try{$result.childExited=$proc.HasExited}catch{};$proc.Dispose()}
+                  if($null -ne $peer){$peer.Dispose()}
+                  if($null -ne $listener){$listener.Stop()}
+                  if($null -ne $output){$output.Dispose()}
+              }
+              return [pscustomobject]$result
+          }
+          $ids=@('valid','same_duplicate','conflict_first','conflict_last','comma_length','negative_length','no_length','transfer_and_length','duplicate_type','encoding','redirect','truncated','stall','stdout_cap','stderr_cap','header_wait')
+          $passed=0
+          foreach($id in $ids){
+              $r=Invoke-CurlFixture $id
+              $ok=$r.request -and -not $r.extra -and $r.childExited -and $r.stdinOnly
+              if($id -ceq 'valid'){$ok=$ok -and $r.status -ceq 'PASS_FIXTURE_ONLY'}
+              elseif($id -ceq 'stdout_cap'){$ok=$ok -and $r.status -ceq 'HOLD_STDOUT_CAP'}
+              elseif($id -ceq 'stderr_cap'){$ok=$ok -and $r.status -ceq 'HOLD_STDERR_CAP'}
+              elseif($id -ceq 'header_wait'){$ok=$ok -and $r.status -ceq 'HOLD_PIPE_DEADLINE'}
+              else{$ok=$ok -and $r.status.StartsWith('HOLD_',[StringComparison]::Ordinal)}
+              if($ok){$passed++;Write-Output ('PASS_CURL '+$id)}else{Write-Output ('FAIL_CURL '+$id)}
+              Write-Output ('CURL_RESULT '+$id+' status='+$r.status+' exit='+$r.exitCode+' lengthHeaders='+$r.observedCL+' request='+$r.request+' extra='+$r.extra+' peerClosed='+$r.peerClosed+' childExited='+$r.childExited+' stdinOnly='+$r.stdinOnly)
+          }
+          Write-Output ('CURL_BOUNDED passed='+$passed+' total='+$ids.Count)
+          if($passed -ne 16 -or $ids.Count -ne 16){throw 'CURL_COMPARISON_FAILED'}
+          ).Count -eq 1 -and [regex]::Matches($req.ToString(),'(?im)^Authorization:').Count -eq 1)
+                  if(-not $result.request){throw 'REQUEST_SCOPE'}
+                  $body='{"ok":true}';$status='200 OK';$headers=@('Content-Type: application/json','Connection: close')
+                  $cl=@('Content-Length: 11')
+                  $stall=$false
+                  switch($id){
+                      'valid' {}
+                      'same_duplicate' {$cl=@('Content-Length: 11','content-length: 11')}
+                      'conflict_first' {$cl=@('Content-Length: 31','Content-Length: 11')}
+                      'conflict_last' {$cl=@('Content-Length: 11','Content-Length: 31')}
+                      'comma_length' {$cl=@('Content-Length: 11, 11')}
+                      'negative_length' {$cl=@('Content-Length: -1')}
+                      'no_length' {$cl=@()}
+                      'transfer_and_length' {$headers+=@('Transfer-Encoding: chunked');$body='b'+$crlf+$body+$crlf+'0'+$crlf+$crlf}
+                      'duplicate_type' {$headers+=@('Content-Type: text/html')}
+                      'encoding' {$headers+=@('Content-Encoding: gzip')}
+                      'redirect' {$status='302 Found';$headers+=@('Location: http://127.0.0.1:'+$port+'/redirected')}
+                      'truncated' {$cl=@('Content-Length: 31')}
+                      'stall' {$cl=@('Content-Length: 31');$stall=$true}
+                      default {throw 'UNKNOWN_CASE'}
+                  }
+                  $response='HTTP/1.1 '+$status+$crlf+(($headers+$cl)-join $crlf)+$crlf+$crlf+$body
+                  $bytes=[Text.Encoding]::ASCII.GetBytes($response)
+                  $wire.Write($bytes,0,$bytes.Length);$wire.Flush()
+                  if(-not $stall){$peer.Client.Shutdown([Net.Sockets.SocketShutdown]::Send)}
+                  if(-not $proc.WaitForExit(6500)){throw 'PROCESS_DEADLINE'}
+                  if(-not $copy.Wait(2000) -or -not $err.Wait(2000)){throw 'CAPTURE_DEADLINE'}
+                  $result.exitCode=$proc.ExitCode
+                  $captured=$output.ToArray()
+                  $captureText=[Text.Encoding]::ASCII.GetString($captured)
+                  $result.observedCL=[regex]::Matches($captureText,'(?im)^Content-Length:').Count
+                  $result.status=Inspect-HeaderCapture $captured $result.exitCode
+                  $result.extra=$listener.Pending()
+                  try{$result.peerClosed=($peer.Client.Poll(1000000,[Net.Sockets.SelectMode]::SelectRead) -and $peer.Available -eq 0)}catch{}
+              }catch{$result.status='ERROR_'+$_.Exception.GetBaseException().GetType().Name}
+              finally{
+                  if($null -ne $proc){try{if(-not $proc.HasExited){$proc.Kill();$null=$proc.WaitForExit(2000)}}catch{};$proc.Dispose()}
+                  if($null -ne $peer){$peer.Dispose()}
+                  if($null -ne $listener){$listener.Stop()}
+                  if($null -ne $output){$output.Dispose()}
+              }
+              return [pscustomobject]$result
+          }
+          $ids=@('valid','same_duplicate','conflict_first','conflict_last','comma_length','negative_length','no_length','transfer_and_length','duplicate_type','encoding','redirect','truncated','stall')
+          $passed=0
+          foreach($id in $ids){
+              $r=Invoke-CurlFixture $id
+              $ok=$r.request -and -not $r.extra
+              if($id -ceq 'valid'){$ok=$ok -and $r.status -ceq 'PASS_FIXTURE_ONLY'}
+              else{$ok=$ok -and $r.status.StartsWith('HOLD_',[StringComparison]::Ordinal)}
+              if($ok){$passed++;Write-Output ('PASS_CURL '+$id)}else{Write-Output ('FAIL_CURL '+$id)}
+              Write-Output ('CURL_RESULT '+$id+' status='+$r.status+' exit='+$r.exitCode+' lengthHeaders='+$r.observedCL+' request='+$r.request+' extra='+$r.extra+' peerClosed='+$r.peerClosed)
+          }
+          Write-Output ('CURL_COMPARISON passed='+$passed+' total='+$ids.Count)
+          if($passed -ne 13 -or $ids.Count -ne 13){throw 'CURL_COMPARISON_FAILED'}
