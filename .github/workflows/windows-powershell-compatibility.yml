@@ -1,0 +1,48 @@
+name: Windows PowerShell 5.1 data type compatibility
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  compatibility:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - name: Verify built-in language and JSON behavior
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) { throw 'WRONG_RUNTIME' }
+          Write-Output ('PowerShell=' + $PSVersionTable.PSVersion)
+          $data = ConvertFrom-Json -InputObject '{"empty":[],"one":[1],"two":[1,2],"missingExample":{},"nullValue":null,"text":"1","number":1,"fraction":1.5,"truth":true,"numericTruth":1,"textTruth":"true"}'
+          $cases = [ordered]@{
+            empty_array = ($data.empty -is [array] -and $data.empty.Length -eq 0)
+            single_array = ($data.one -is [array] -and $data.one.Length -eq 1)
+            multiple_array = ($data.two -is [array] -and $data.two.Length -eq 2)
+            null_value = ($null -eq $data.nullValue)
+            absent_property = ($null -eq $data.missingExample.absent)
+            text_is_string = ($data.text -is [string])
+            integer_type = ($data.number -is [int] -or $data.number -is [long])
+            fraction_not_integer = ($data.fraction -isnot [int] -and $data.fraction -isnot [long])
+            bool_type = ($data.truth -is [bool])
+            number_not_bool = ($data.numericTruth -isnot [bool])
+            text_not_bool = ($data.textTruth -isnot [bool])
+          }
+          $set = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+          $cases['set_constructed'] = ($set -is [System.Collections.Generic.HashSet[string]])
+          $cases['set_first'] = $set.Add('sample')
+          $cases['set_duplicate_case'] = (-not $set.Add('SAMPLE'))
+          $cases['set_count'] = ($set.Count -eq 1)
+          $pass = 0
+          foreach ($name in $cases.Keys) {
+            if ($cases[$name] -is [bool] -and $cases[$name]) { $pass++; Write-Output ('PASS ' + $name) }
+            else { Write-Output ('FAIL ' + $name) }
+          }
+          Write-Output ('GENERIC_COMPATIBILITY passed=' + $pass + ' total=' + $cases.Count)
+          if ($cases.Count -ne 15 -or $pass -ne 15) { throw 'COMPATIBILITY_FAILED' }
