@@ -52,3 +52,1191 @@ jobs:
           }
           Write-Output ('GENERIC_COMPATIBILITY passed=' + $pass + ' total=' + $cases.Count)
           if ($cases.Count -ne 15 -or $pass -ne 15) { throw 'COMPATIBILITY_FAILED' }
+      - name: Validate synthetic responses
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) { throw 'WRONG_RUNTIME' }
+          function Integer($v) { ($v -is [int] -or $v -is [long]) -and $v -ge 0 -and $v -le 9007199254740991 }
+          function EmptyList($v) { $v -is [array] -and $v.Length -eq 0 }
+          function Flag($v,$wanted) { $v -is [bool] -and $v -eq $wanted }
+          function NonBlank($v) { $v -is [string] -and -not [string]::IsNullOrWhiteSpace($v) }
+          function Unit($v) { ($v -is [int] -or $v -is [long] -or $v -is [decimal] -or $v -is [double]) -and $v -eq 1 }
+          function Envelope($v) { $v -is [pscustomobject] -and (Flag $v.ok $true) -and (EmptyList $v.faults) }
+          function FilteredEmpty($v) {
+            if (-not (Envelope $v) -or -not (EmptyList $v.items) -or $v.meta -isnot [pscustomobject]) { return $false }
+            $m=$v.meta
+            foreach ($k in @('matched','index','limit','all','pages')) { if (-not (Integer $m.$k)) { return $false } }
+            return ($m.matched -eq 0 -and $m.index -eq 1 -and $m.limit -gt 0 -and $m.pages -eq [Math]::Ceiling($m.all / $m.limit))
+          }
+          function Inventory($v) {
+            if ($v -isnot [array] -or $v.Length -lt 1 -or $v.Length -gt 10) { return $false }
+            $known=[System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            $first=$v[0].meta
+            if ($first -isnot [pscustomobject]) { return $false }
+            foreach ($key in @('all','limit','pages')) { if (-not (Integer $first.$key)) { return $false } }
+            if ($first.limit -lt 1 -or $first.limit -gt 1000 -or $first.pages -ne [Math]::Ceiling($first.all / $first.limit) -or $v.Length -ne [Math]::Max(1,$first.pages)) { return $false }
+            $position=0
+            foreach ($p in $v) {
+              $position++
+              if (-not (Envelope $p) -or $p.meta -isnot [pscustomobject] -or $p.items -isnot [array]) { return $false }
+              $m=$p.meta
+              foreach ($key in @('index','matched','all','limit','pages')) { if (-not (Integer $m.$key)) { return $false } }
+              if ($m.index -ne $position -or $m.all -ne $first.all -or $m.limit -ne $first.limit -or $m.pages -ne $first.pages -or $m.matched -ne $p.items.Length) { return $false }
+              if ($p.items.Length -ne [Math]::Min($first.limit,[Math]::Max(0,$first.all-($position-1)*$first.limit))) { return $false }
+              foreach ($item in $p.items) {
+                if ($item -isnot [pscustomobject] -or -not (NonBlank $item.key) -or -not (NonBlank $item.owner) -or -not (NonBlank $item.category) -or -not (NonBlank $item.label) -or $item.local -isnot [bool]) { return $false }
+                if ([StringComparer]::OrdinalIgnoreCase.Equals($item.owner,'reserved-sample') -or -not $known.Add($item.key)) { return $false }
+              }
+            }
+            return ($known.Count -eq $first.all)
+          }
+          function LocalPolicy($v) {
+            if (-not (Envelope $v) -or $v.item -isnot [pscustomobject]) { return $false }
+            $p=$v.item
+            if ($p.label -isnot [string] -or $p.label -cne 'sample-service' -or -not (NonBlank $p.key) -or -not (Flag $p.export $false) -or -not (EmptyList $p.listeners)) { return $false }
+            $a=$p.audit; $t=$p.trace
+            if ($a -isnot [pscustomobject] -or $t -isnot [pscustomobject]) { return $false }
+            return ((Flag $a.enabled $true) -and (Flag $a.requests $true) -and (Flag $a.local $true) -and (Unit $a.fraction) -and (EmptyList $a.outputs) -and (Flag $t.enabled $false) -and (EmptyList $t.outputs))
+          }
+          $fixtureText = @'
+          [
+            {
+              "group": "F",
+              "id": "F01",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "items": [],
+                "meta": {
+                  "matched": 0,
+                  "index": 1,
+                  "limit": 10,
+                  "all": 23,
+                  "pages": 3
+                }
+              },
+              "accept": true
+            },
+            {
+              "group": "F",
+              "id": "F02",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "items": [],
+                "meta": {
+                  "matched": 0,
+                  "index": 1,
+                  "limit": 10,
+                  "all": 0,
+                  "pages": 0
+                }
+              },
+              "accept": true
+            },
+            {
+              "group": "F",
+              "id": "F03",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "items": []
+              },
+              "accept": false
+            },
+            {
+              "group": "F",
+              "id": "F04",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "items": [],
+                "meta": {
+                  "matched": "0",
+                  "index": 1,
+                  "limit": 10,
+                  "all": 23,
+                  "pages": 3
+                }
+              },
+              "accept": false
+            },
+            {
+              "group": "F",
+              "id": "F05",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "items": [],
+                "meta": {
+                  "matched": 0,
+                  "index": 2,
+                  "limit": 10,
+                  "all": 23,
+                  "pages": 3
+                }
+              },
+              "accept": false
+            },
+            {
+              "group": "F",
+              "id": "F06",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "items": [],
+                "meta": {
+                  "matched": 0,
+                  "index": 1,
+                  "limit": 10,
+                  "all": 23,
+                  "pages": 1
+                }
+              },
+              "accept": false
+            },
+            {
+              "group": "F",
+              "id": "F07",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "items": [
+                  {
+                    "key": "example"
+                  }
+                ],
+                "meta": {
+                  "matched": 0,
+                  "index": 1,
+                  "limit": 10,
+                  "all": 23,
+                  "pages": 3
+                }
+              },
+              "accept": false
+            },
+            {
+              "group": "F",
+              "id": "F08",
+              "data": {
+                "ok": false,
+                "faults": [],
+                "items": [],
+                "meta": {
+                  "matched": 0,
+                  "index": 1,
+                  "limit": 10,
+                  "all": 23,
+                  "pages": 3
+                }
+              },
+              "accept": false
+            },
+            {
+              "group": "F",
+              "id": "F09",
+              "data": {
+                "ok": true,
+                "faults": [
+                  {
+                    "code": 1
+                  }
+                ],
+                "items": [],
+                "meta": {
+                  "matched": 0,
+                  "index": 1,
+                  "limit": 10,
+                  "all": 23,
+                  "pages": 3
+                }
+              },
+              "accept": false
+            },
+            {
+              "group": "F",
+              "id": "F10",
+              "data": {
+                "ok": true,
+                "items": [],
+                "meta": {
+                  "matched": 0,
+                  "index": 1,
+                  "limit": 10,
+                  "all": 23,
+                  "pages": 3
+                }
+              },
+              "accept": false
+            },
+            {
+              "group": "F",
+              "id": "F11",
+              "data": {
+                "ok": true,
+                "faults": null,
+                "items": [],
+                "meta": {
+                  "matched": 0,
+                  "index": 1,
+                  "limit": 10,
+                  "all": 23,
+                  "pages": 3
+                }
+              },
+              "accept": false
+            },
+            {
+              "group": "I",
+              "id": "I01",
+              "data": [
+                {
+                  "ok": true,
+                  "faults": [],
+                  "items": [
+                    {
+                      "key": "record-a",
+                      "owner": "other-sample",
+                      "category": "type-a",
+                      "label": "label-a",
+                      "local": true
+                    }
+                  ],
+                  "meta": {
+                    "matched": 1,
+                    "index": 1,
+                    "limit": 1,
+                    "all": 2,
+                    "pages": 2
+                  }
+                },
+                {
+                  "ok": true,
+                  "faults": [],
+                  "items": [
+                    {
+                      "key": "record-b",
+                      "owner": "other-sample",
+                      "category": "type-a",
+                      "label": "label-b",
+                      "local": true
+                    }
+                  ],
+                  "meta": {
+                    "matched": 1,
+                    "index": 2,
+                    "limit": 1,
+                    "all": 2,
+                    "pages": 2
+                  }
+                }
+              ],
+              "accept": true
+            },
+            {
+              "group": "I",
+              "id": "I02",
+              "data": [
+                {
+                  "ok": true,
+                  "faults": [],
+                  "items": [],
+                  "meta": {
+                    "matched": 0,
+                    "index": 1,
+                    "limit": 1,
+                    "all": 0,
+                    "pages": 0
+                  }
+                }
+              ],
+              "accept": true
+            },
+            {
+              "group": "I",
+              "id": "I03",
+              "data": [
+                {
+                  "ok": true,
+                  "faults": [],
+                  "items": [
+                    {
+                      "key": "record-a",
+                      "owner": "other-sample",
+                      "category": "type-a",
+                      "label": "label-a",
+                      "local": true
+                    }
+                  ],
+                  "meta": {
+                    "matched": 1,
+                    "index": 1,
+                    "limit": 1,
+                    "all": 2,
+                    "pages": 2
+                  }
+                }
+              ],
+              "accept": false
+            },
+            {
+              "group": "I",
+              "id": "I04",
+              "data": [
+                {
+                  "ok": true,
+                  "faults": [],
+                  "items": [
+                    {
+                      "key": "record-a",
+                      "owner": "other-sample",
+                      "category": "type-a",
+                      "label": "label-a",
+                      "local": true
+                    }
+                  ],
+                  "meta": {
+                    "matched": 1,
+                    "index": 1,
+                    "limit": 1,
+                    "all": 2,
+                    "pages": 2
+                  }
+                },
+                {
+                  "ok": true,
+                  "faults": [],
+                  "items": [
+                    {
+                      "key": "record-a",
+                      "owner": "other-sample",
+                      "category": "type-a",
+                      "label": "label-b",
+                      "local": true
+                    }
+                  ],
+                  "meta": {
+                    "matched": 1,
+                    "index": 2,
+                    "limit": 1,
+                    "all": 2,
+                    "pages": 2
+                  }
+                }
+              ],
+              "accept": false
+            },
+            {
+              "group": "I",
+              "id": "I05",
+              "data": [
+                {
+                  "ok": true,
+                  "faults": [],
+                  "items": [
+                    {
+                      "key": "record-a",
+                      "owner": "other-sample",
+                      "category": "type-a",
+                      "label": "label-a",
+                      "local": true
+                    }
+                  ],
+                  "meta": {
+                    "matched": 1,
+                    "index": 1,
+                    "limit": 1,
+                    "all": 2,
+                    "pages": 2
+                  }
+                },
+                {
+                  "ok": true,
+                  "faults": [],
+                  "items": [
+                    {
+                      "key": "record-b",
+                      "owner": "other-sample",
+                      "category": "type-a",
+                      "label": "label-b",
+                      "local": true
+                    }
+                  ],
+                  "meta": {
+                    "matched": 1,
+                    "index": 2,
+                    "limit": 1,
+                    "all": 3,
+                    "pages": 2
+                  }
+                }
+              ],
+              "accept": false
+            },
+            {
+              "group": "I",
+              "id": "I06",
+              "data": [
+                {
+                  "ok": true,
+                  "faults": [],
+                  "items": [
+                    {
+                      "key": "record-a",
+                      "owner": "other-sample",
+                      "category": "type-a",
+                      "label": "label-a"
+                    }
+                  ],
+                  "meta": {
+                    "matched": 1,
+                    "index": 1,
+                    "limit": 1,
+                    "all": 2,
+                    "pages": 2
+                  }
+                },
+                {
+                  "ok": true,
+                  "faults": [],
+                  "items": [
+                    {
+                      "key": "record-b",
+                      "owner": "other-sample",
+                      "category": "type-a",
+                      "label": "label-b",
+                      "local": true
+                    }
+                  ],
+                  "meta": {
+                    "matched": 1,
+                    "index": 2,
+                    "limit": 1,
+                    "all": 2,
+                    "pages": 2
+                  }
+                }
+              ],
+              "accept": false
+            },
+            {
+              "group": "I",
+              "id": "I07",
+              "data": [
+                {
+                  "ok": true,
+                  "faults": [],
+                  "items": [
+                    {
+                      "key": "record-a",
+                      "owner": "reserved-sample",
+                      "category": "type-a",
+                      "label": "label-a",
+                      "local": true
+                    }
+                  ],
+                  "meta": {
+                    "matched": 1,
+                    "index": 1,
+                    "limit": 1,
+                    "all": 2,
+                    "pages": 2
+                  }
+                },
+                {
+                  "ok": true,
+                  "faults": [],
+                  "items": [
+                    {
+                      "key": "record-b",
+                      "owner": "other-sample",
+                      "category": "type-a",
+                      "label": "label-b",
+                      "local": true
+                    }
+                  ],
+                  "meta": {
+                    "matched": 1,
+                    "index": 2,
+                    "limit": 1,
+                    "all": 2,
+                    "pages": 2
+                  }
+                }
+              ],
+              "accept": false
+            },
+            {
+              "group": "I",
+              "id": "I08",
+              "data": [
+                {
+                  "ok": true,
+                  "faults": [],
+                  "items": [
+                    {
+                      "key": "record-a",
+                      "owner": "RESERVED-SAMPLE",
+                      "category": "type-a",
+                      "label": "label-a",
+                      "local": true
+                    }
+                  ],
+                  "meta": {
+                    "matched": 1,
+                    "index": 1,
+                    "limit": 1,
+                    "all": 2,
+                    "pages": 2
+                  }
+                },
+                {
+                  "ok": true,
+                  "faults": [],
+                  "items": [
+                    {
+                      "key": "record-b",
+                      "owner": "other-sample",
+                      "category": "type-a",
+                      "label": "label-b",
+                      "local": true
+                    }
+                  ],
+                  "meta": {
+                    "matched": 1,
+                    "index": 2,
+                    "limit": 1,
+                    "all": 2,
+                    "pages": 2
+                  }
+                }
+              ],
+              "accept": false
+            },
+            {
+              "group": "I",
+              "id": "I09",
+              "data": [
+                {
+                  "ok": true,
+                  "faults": [],
+                  "items": [
+                    {
+                      "key": "record-a",
+                      "owner": "other-sample",
+                      "category": "type-a",
+                      "label": "label-a",
+                      "local": true
+                    }
+                  ],
+                  "meta": {
+                    "matched": "1",
+                    "index": 1,
+                    "limit": 1,
+                    "all": 2,
+                    "pages": 2
+                  }
+                },
+                {
+                  "ok": true,
+                  "faults": [],
+                  "items": [
+                    {
+                      "key": "record-b",
+                      "owner": "other-sample",
+                      "category": "type-a",
+                      "label": "label-b",
+                      "local": true
+                    }
+                  ],
+                  "meta": {
+                    "matched": 1,
+                    "index": 2,
+                    "limit": 1,
+                    "all": 2,
+                    "pages": 2
+                  }
+                }
+              ],
+              "accept": false
+            },
+            {
+              "group": "I",
+              "id": "I10",
+              "data": [
+                {
+                  "ok": true,
+                  "faults": [],
+                  "items": [
+                    {
+                      "key": "record-a",
+                      "owner": "other-sample",
+                      "category": "type-a",
+                      "label": "label-a",
+                      "local": true
+                    }
+                  ],
+                  "meta": {
+                    "matched": 1,
+                    "index": 1,
+                    "limit": 1,
+                    "all": 2,
+                    "pages": 2
+                  }
+                },
+                {
+                  "ok": true,
+                  "faults": [],
+                  "items": [
+                    {
+                      "key": "RECORD-A",
+                      "owner": "other-sample",
+                      "category": "type-a",
+                      "label": "label-b",
+                      "local": true
+                    }
+                  ],
+                  "meta": {
+                    "matched": 1,
+                    "index": 2,
+                    "limit": 1,
+                    "all": 2,
+                    "pages": 2
+                  }
+                }
+              ],
+              "accept": false
+            },
+            {
+              "group": "I",
+              "id": "I11",
+              "data": [
+                {
+                  "ok": true,
+                  "faults": [],
+                  "items": [
+                    {
+                      "key": "record-a",
+                      "owner": "other-sample",
+                      "category": "type-a",
+                      "label": "label-a",
+                      "local": true
+                    }
+                  ],
+                  "meta": {
+                    "matched": 1,
+                    "index": 1,
+                    "limit": 1,
+                    "all": 2,
+                    "pages": 2.5
+                  }
+                },
+                {
+                  "ok": true,
+                  "faults": [],
+                  "items": [
+                    {
+                      "key": "record-b",
+                      "owner": "other-sample",
+                      "category": "type-a",
+                      "label": "label-b",
+                      "local": true
+                    }
+                  ],
+                  "meta": {
+                    "matched": 1,
+                    "index": 2,
+                    "limit": 1,
+                    "all": 2,
+                    "pages": 2
+                  }
+                }
+              ],
+              "accept": false
+            },
+            {
+              "group": "L",
+              "id": "L01",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "item": {
+                  "label": "sample-service",
+                  "key": "example-key",
+                  "export": false,
+                  "listeners": [],
+                  "audit": {
+                    "enabled": true,
+                    "requests": true,
+                    "local": true,
+                    "fraction": 1,
+                    "outputs": []
+                  },
+                  "trace": {
+                    "enabled": false,
+                    "outputs": []
+                  }
+                }
+              },
+              "accept": true
+            },
+            {
+              "group": "L",
+              "id": "L02",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "item": {
+                  "label": "sample-service",
+                  "key": "example-key",
+                  "export": true,
+                  "listeners": [],
+                  "audit": {
+                    "enabled": true,
+                    "requests": true,
+                    "local": true,
+                    "fraction": 1,
+                    "outputs": []
+                  },
+                  "trace": {
+                    "enabled": false,
+                    "outputs": []
+                  }
+                }
+              },
+              "accept": false
+            },
+            {
+              "group": "L",
+              "id": "L03",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "item": {
+                  "label": "sample-service",
+                  "key": "example-key",
+                  "export": false,
+                  "listeners": [
+                    "sample"
+                  ],
+                  "audit": {
+                    "enabled": true,
+                    "requests": true,
+                    "local": true,
+                    "fraction": 1,
+                    "outputs": []
+                  },
+                  "trace": {
+                    "enabled": false,
+                    "outputs": []
+                  }
+                }
+              },
+              "accept": false
+            },
+            {
+              "group": "L",
+              "id": "L04",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "item": {
+                  "label": "sample-service",
+                  "key": "example-key",
+                  "export": false,
+                  "listeners": [],
+                  "audit": {
+                    "enabled": true,
+                    "requests": true,
+                    "fraction": 1,
+                    "outputs": []
+                  },
+                  "trace": {
+                    "enabled": false,
+                    "outputs": []
+                  }
+                }
+              },
+              "accept": false
+            },
+            {
+              "group": "L",
+              "id": "L05",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "item": {
+                  "label": "sample-service",
+                  "key": "example-key",
+                  "export": false,
+                  "listeners": [],
+                  "audit": {
+                    "enabled": true,
+                    "requests": false,
+                    "local": true,
+                    "fraction": 1,
+                    "outputs": []
+                  },
+                  "trace": {
+                    "enabled": false,
+                    "outputs": []
+                  }
+                }
+              },
+              "accept": false
+            },
+            {
+              "group": "L",
+              "id": "L06",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "item": {
+                  "label": "sample-service",
+                  "key": "example-key",
+                  "export": false,
+                  "listeners": [],
+                  "audit": {
+                    "enabled": "true",
+                    "requests": true,
+                    "local": true,
+                    "fraction": 1,
+                    "outputs": []
+                  },
+                  "trace": {
+                    "enabled": false,
+                    "outputs": []
+                  }
+                }
+              },
+              "accept": false
+            },
+            {
+              "group": "L",
+              "id": "L07",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "item": {
+                  "label": "sample-service",
+                  "key": "example-key",
+                  "export": false,
+                  "listeners": [],
+                  "audit": {
+                    "enabled": true,
+                    "requests": true,
+                    "local": true,
+                    "fraction": 1,
+                    "outputs": []
+                  },
+                  "trace": {
+                    "enabled": true,
+                    "outputs": []
+                  }
+                }
+              },
+              "accept": false
+            },
+            {
+              "group": "L",
+              "id": "L08",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "item": {
+                  "label": "sample-service",
+                  "key": "example-key",
+                  "export": false,
+                  "listeners": [],
+                  "audit": {
+                    "enabled": true,
+                    "requests": true,
+                    "local": true,
+                    "fraction": 1
+                  },
+                  "trace": {
+                    "enabled": false,
+                    "outputs": []
+                  }
+                }
+              },
+              "accept": false
+            },
+            {
+              "group": "L",
+              "id": "L09",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "item": {
+                  "label": "sample-service",
+                  "key": "example-key",
+                  "export": false,
+                  "listeners": [],
+                  "audit": {
+                    "enabled": true,
+                    "requests": true,
+                    "local": true,
+                    "fraction": 1,
+                    "outputs": [
+                      "sample"
+                    ]
+                  },
+                  "trace": {
+                    "enabled": false,
+                    "outputs": []
+                  }
+                }
+              },
+              "accept": false
+            },
+            {
+              "group": "L",
+              "id": "L10",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "item": {
+                  "label": "other-service",
+                  "key": "example-key",
+                  "export": false,
+                  "listeners": [],
+                  "audit": {
+                    "enabled": true,
+                    "requests": true,
+                    "local": true,
+                    "fraction": 1,
+                    "outputs": []
+                  },
+                  "trace": {
+                    "enabled": false,
+                    "outputs": []
+                  }
+                }
+              },
+              "accept": false
+            },
+            {
+              "group": "L",
+              "id": "L11",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "item": {
+                  "label": "sample-service",
+                  "key": "example-key",
+                  "export": 0,
+                  "listeners": [],
+                  "audit": {
+                    "enabled": true,
+                    "requests": true,
+                    "local": true,
+                    "fraction": 1,
+                    "outputs": []
+                  },
+                  "trace": {
+                    "enabled": false,
+                    "outputs": []
+                  }
+                }
+              },
+              "accept": false
+            },
+            {
+              "group": "L",
+              "id": "L12",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "item": {
+                  "label": "sample-service",
+                  "key": "example-key",
+                  "export": false,
+                  "listeners": [],
+                  "audit": {
+                    "enabled": true,
+                    "requests": true,
+                    "local": true,
+                    "fraction": "1",
+                    "outputs": []
+                  },
+                  "trace": {
+                    "enabled": false,
+                    "outputs": []
+                  }
+                }
+              },
+              "accept": false
+            },
+            {
+              "group": "L",
+              "id": "L13",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "item": {
+                  "label": "sample-service",
+                  "key": "example-key",
+                  "export": false,
+                  "listeners": [],
+                  "audit": {
+                    "enabled": true,
+                    "requests": true,
+                    "local": true,
+                    "fraction": 1,
+                    "outputs": ""
+                  },
+                  "trace": {
+                    "enabled": false,
+                    "outputs": []
+                  }
+                }
+              },
+              "accept": false
+            },
+            {
+              "group": "L",
+              "id": "L14",
+              "data": {
+                "ok": true,
+                "faults": []
+              },
+              "accept": false
+            },
+            {
+              "group": "L",
+              "id": "L15",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "item": {
+                  "label": [],
+                  "key": "example-key",
+                  "export": false,
+                  "listeners": [],
+                  "audit": {
+                    "enabled": true,
+                    "requests": true,
+                    "local": true,
+                    "fraction": 1,
+                    "outputs": []
+                  },
+                  "trace": {
+                    "enabled": false,
+                    "outputs": []
+                  }
+                }
+              },
+              "accept": false
+            },
+            {
+              "group": "L",
+              "id": "L16",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "item": {
+                  "label": [
+                    "sample-service"
+                  ],
+                  "key": "example-key",
+                  "export": false,
+                  "listeners": [],
+                  "audit": {
+                    "enabled": true,
+                    "requests": true,
+                    "local": true,
+                    "fraction": 1,
+                    "outputs": []
+                  },
+                  "trace": {
+                    "enabled": false,
+                    "outputs": []
+                  }
+                }
+              },
+              "accept": false
+            },
+            {
+              "group": "L",
+              "id": "L17",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "item": {
+                  "label": [
+                    "sample-service",
+                    "sample-service"
+                  ],
+                  "key": "example-key",
+                  "export": false,
+                  "listeners": [],
+                  "audit": {
+                    "enabled": true,
+                    "requests": true,
+                    "local": true,
+                    "fraction": 1,
+                    "outputs": []
+                  },
+                  "trace": {
+                    "enabled": false,
+                    "outputs": []
+                  }
+                }
+              },
+              "accept": false
+            },
+            {
+              "group": "L",
+              "id": "L18",
+              "data": {
+                "ok": true,
+                "faults": [],
+                "item": {
+                  "label": 42,
+                  "key": "example-key",
+                  "export": false,
+                  "listeners": [],
+                  "audit": {
+                    "enabled": true,
+                    "requests": true,
+                    "local": true,
+                    "fraction": 1,
+                    "outputs": []
+                  },
+                  "trace": {
+                    "enabled": false,
+                    "outputs": []
+                  }
+                }
+              },
+              "accept": false
+            }
+          ]
+          '@
+          $cases=ConvertFrom-Json -InputObject $fixtureText
+          $passed=0
+          foreach ($c in $cases) {
+            try {
+              $actual=switch -CaseSensitive ($c.group) {
+                'F' { FilteredEmpty $c.data }
+                'I' { Inventory $c.data }
+                'L' { LocalPolicy $c.data }
+                default { throw 'UNKNOWN_GROUP' }
+              }
+              if ($actual -isnot [bool]) { throw 'NON_BOOLEAN' }
+              if ($actual -eq $c.accept) { $passed++; Write-Output ('PASS '+$c.id) }
+              else { Write-Output ('FAIL '+$c.id) }
+            } catch { Write-Output ('ERROR '+$c.id) }
+          }
+          Write-Output ('GENERIC_RESPONSE passed='+$passed+' total='+$cases.Count)
+          if ($cases.Count -ne 40 -or $passed -ne 40) { throw 'GENERIC_RESPONSE_FAILED' }
+          # Observations only: the parser may collapse duplicate properties or reject them.
+          foreach ($raw in @('{"flag":false,"flag":true}','{"flag":false,"FLAG":true}','{"FLAG":true}')) {
+            try {
+              $o=ConvertFrom-Json -InputObject $raw
+              Write-Output ('PARSER_OBSERVATION properties='+$o.PSObject.Properties.Count+' flag='+$o.flag)
+            } catch { Write-Output 'PARSER_OBSERVATION rejected' }
+          }
