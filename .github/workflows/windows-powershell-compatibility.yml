@@ -2775,9 +2775,9 @@ jobs:
               }finally{foreach($store in $stores){$store.Dispose()}}
           }
           
-          function Invoke-CurlFixture([string]$id){
+          function Invoke-CurlFixture([string]$id,[bool]$legacy=$false){
               $listener=$null;$peer=$null;$wire=$null;$proc=$null;$output=$null
-              $result=[ordered]@{status='ERROR';exitCode=-999;request=$false;extra=$true;observedCL=-1;peerClosed=$false;childExited=$false;stdinOnly=$false}
+              $result=[ordered]@{status='ERROR';exitCode=-999;request=$false;extra=$true;observedCL=-1;peerClosed=$false;childExited=$false;stdinOnly=$false;stage='setup';requestLine=$false;terminator=$false;authCount=-1;exactCount=-1;nonAscii=-1;writerPreamble=-1;writerCodePage=-1;legacyRegex=$false;forbidden=$true}
               $clock=[Diagnostics.Stopwatch]::StartNew()
               $crlf=[string][char]13+[char]10
               try{
@@ -2790,22 +2790,49 @@ jobs:
                   $si.UseShellExecute=$false;$si.CreateNoWindow=$true
                   $si.RedirectStandardOutput=$true;$si.RedirectStandardError=$true;$si.RedirectStandardInput=$true
                   $accept=$listener.AcceptTcpClientAsync()
-                  $proc=[Diagnostics.Process]::Start($si)
+                  $result.stage='start'
+                  $savedEncoding=[Console]::InputEncoding
+                  try{
+                      if(-not $legacy){[Console]::InputEncoding=[Text.UTF8Encoding]::new($false,$true)}
+                      $proc=[Diagnostics.Process]::Start($si)
+                  }finally{
+                      if(-not $legacy){[Console]::InputEncoding=$savedEncoding}
+                  }
+                  $result.writerPreamble=$proc.StandardInput.Encoding.GetPreamble().Length
+                  $result.writerCodePage=$proc.StandardInput.Encoding.CodePage
+                  $result.stage='stdin'
+                  if(-not $legacy -and ($result.writerPreamble -ne 0 -or $result.writerCodePage -ne 65001)){throw 'INPUT_ENCODING'}
                   $fake='SYNTHETIC_ONLY_123'
                   $result.stdinOnly=(-not $si.Arguments.Contains($fake))
                   $proc.StandardInput.WriteLine('Authorization: Bearer '+$fake)
                   $proc.StandardInput.Close()
+                  $result.stage='accept'
                   if(-not $accept.Wait(3000)){throw 'ACCEPT_TIMEOUT'}
                   $peer=$accept.GetAwaiter().GetResult()
                   $wire=$peer.GetStream();$wire.ReadTimeout=2500;$wire.WriteTimeout=2500
+                  $result.stage='request_read'
                   $req=[Text.StringBuilder]::new()
                   for($i=0;$i -lt 8192;$i++){
                       $b=$wire.ReadByte();if($b -lt 0){throw 'REQUEST_EOF'}
                       [void]$req.Append([char]$b)
                       if($req.ToString().EndsWith($crlf+$crlf)){break}
                   }
-                  $result.request=($req.ToString().StartsWith('GET /probe HTTP/1.1'+$crlf) -and $req.ToString().EndsWith($crlf+$crlf) -and $req.ToString() -notmatch '(?im)^(Proxy-Authorization|Cookie):' -and [regex]::Matches($req.ToString(),'(?im)^Authorization: Bearer SYNTHETIC_ONLY_123\r?$').Count -eq 1 -and [regex]::Matches($req.ToString(),'(?im)^Authorization:').Count -eq 1)
+                  $result.stage='request_check'
+                  $rt=$req.ToString()
+                  $result.requestLine=$rt.StartsWith('GET /probe HTTP/1.1'+$crlf,[StringComparison]::Ordinal)
+                  $result.terminator=$rt.EndsWith($crlf+$crlf,[StringComparison]::Ordinal)
+                  $result.forbidden=[regex]::IsMatch($rt,'(?im)^(Proxy-Authorization|Cookie):')
+                  $result.nonAscii=[regex]::Matches($rt,'[^\x00-\x7F]').Count
+                  $result.authCount=0;$result.exactCount=0
+                  foreach($line in $rt.Split([string[]]@($crlf),[StringSplitOptions]::None)){
+                      if($line.StartsWith('Authorization:',[StringComparison]::OrdinalIgnoreCase)){$result.authCount++}
+                      if($line -ceq ('Authorization: Bearer '+$fake)){$result.exactCount++}
+                  }
+                  $result.legacyRegex=([regex]::Matches($rt,'(?im)^Authorization: Bearer SYNTHETIC_ONLY_123\r?$').Count -eq 1)
+                  $result.request=($result.requestLine -and $result.terminator -and -not $result.forbidden -and $result.nonAscii -eq 0 -and $result.authCount -eq 1 -and $result.exactCount -eq 1 -and $result.legacyRegex)
+                  if(-not $result.request){$result.extra=$listener.Pending();throw 'REQUEST_SCOPE'}
                   if(-not $result.request){throw 'REQUEST_SCOPE'}
+                  $result.stage='response'
                   $body='{"ok":true}';$status='200 OK';$headers=@('Content-Type: application/json','Connection: close')
                   $cl=@('Content-Length: 11')
                   $stall=$false
@@ -2836,6 +2863,7 @@ jobs:
                   if($id -ceq 'stdout_cap'){$outCap=32}
                   if($id -ceq 'stderr_cap'){$errCap=4}
                   if($id -ceq 'header_wait'){$deadline=1800}
+                  $result.stage='capture'
                   $capture=Read-BoundedPipes $proc $clock $deadline $outCap $errCap
                   $result.status=$capture.status
                   if($capture.status -ceq 'CAPTURED'){
@@ -2856,6 +2884,14 @@ jobs:
               }
               return [pscustomobject]$result
           }
+          function Write-RequestObservation([string]$label,$r){
+              Write-Output ('STDIN_OBSERVATION '+$label+' stage='+$r.stage+' codePage='+$r.writerCodePage+' preamble='+$r.writerPreamble+' requestLine='+$r.requestLine+' terminator='+$r.terminator+' authCount='+$r.authCount+' exactCount='+$r.exactCount+' legacyRegex='+$r.legacyRegex+' nonAscii='+$r.nonAscii+' forbidden='+$r.forbidden+' status='+$r.status)
+          }
+          $legacyProbe=Invoke-CurlFixture 'valid' $true
+          Write-RequestObservation 'legacy' $legacyProbe
+          $fixedProbe=Invoke-CurlFixture 'valid' $false
+          Write-RequestObservation 'bomless' $fixedProbe
+          if(-not $fixedProbe.request -or $fixedProbe.writerPreamble -ne 0 -or -not $fixedProbe.childExited -or $fixedProbe.status -cne 'PASS_FIXTURE_ONLY'){throw 'STDIN_DIAGNOSTIC_FAILED'}
           $ids=@('valid','same_duplicate','conflict_first','conflict_last','comma_length','negative_length','no_length','transfer_and_length','duplicate_type','encoding','redirect','truncated','stall','stdout_cap','stderr_cap','header_wait')
           $passed=0
           foreach($id in $ids){
@@ -2866,8 +2902,8 @@ jobs:
               elseif($id -ceq 'stderr_cap'){$ok=$ok -and $r.status -ceq 'HOLD_STDERR_CAP'}
               elseif($id -ceq 'header_wait'){$ok=$ok -and $r.status -ceq 'HOLD_PIPE_DEADLINE'}
               else{$ok=$ok -and $r.status.StartsWith('HOLD_',[StringComparison]::Ordinal)}
-              if($ok){$passed++;Write-Output ('PASS_CURL '+$id)}else{Write-Output ('FAIL_CURL '+$id)}
+              if($ok){$passed++;Write-Output ('PASS_CURL '+$id)}else{Write-Output ('FAIL_CURL '+$id);Write-RequestObservation $id $r}
               Write-Output ('CURL_RESULT '+$id+' status='+$r.status+' exit='+$r.exitCode+' lengthHeaders='+$r.observedCL+' request='+$r.request+' extra='+$r.extra+' peerClosed='+$r.peerClosed+' childExited='+$r.childExited+' stdinOnly='+$r.stdinOnly)
           }
-          Write-Output ('CURL_BOUNDED passed='+$passed+' total='+$ids.Count)
+          Write-Output ('CURL_BOUNDED_R2 passed='+$passed+' total='+$ids.Count)
           if($passed -ne 16 -or $ids.Count -ne 16){throw 'CURL_COMPARISON_FAILED'}
