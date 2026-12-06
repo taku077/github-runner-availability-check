@@ -4549,12 +4549,12 @@ jobs:
               if($LASTEXITCODE -ne 0){throw 'D2_JOB_BOUNDARY_FAILED'}
           } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
 
-      - name: RV20-D3-R8 creation-time Job Object and isolated TLS
+      - name: RV20-D3-R9 creation-time Job Object and isolated TLS
         if: ${{ !cancelled() }}
         shell: powershell
         run: |
           $ErrorActionPreference='Stop'
-          $fixture=Join-Path $env:RUNNER_TEMP 'rv20d3-r8-generic-fixture.py'
+          $fixture=Join-Path $env:RUNNER_TEMP 'rv20d3-r9-generic-fixture.py'
           $source=@'
           """Synthetic isolated TLS harness under a creation-time Windows Job Object. No production authorization."""
           import ctypes as c
@@ -4760,6 +4760,11 @@ jobs:
                   if not words:continue
                   if words[0] in ("PASS_D1","FAIL_D1","RV20_CHILD_ERROR","RV20_CHILD_FAILURE") and len(words)>1 and words[1] in labels:
                       print("D3_R1_STAGE "+words[0]+" "+words[1],flush=True)
+                  elif len(words)==5 and words[0]=="D3_R9_FRAME" and words[1] in ("no_length","no_length_clean"):
+                      allowed={"HOLD:LENGTH","HOLD:PROCESS_RESULT","HOLD:SIZE","HOLD:ENCODING","HOLD:DUPLICATE_HEADER","HOLD_PIPE_DEADLINE","PASS_ENVELOPE_ONLY","NO_RESULT","HOLD:HTTP_STATUS","HOLD:HEADER_BOUNDARY","HOLD:MEDIA","HOLD:RAW_PROFILE","HOLD_STDOUT_CAP","HOLD_STDERR_CAP","OTHER"}
+                      code=words[3]
+                      if words[2] in allowed and (code=="OTHER" or (len(code)<=4 and code.lstrip("-").isascii() and code.lstrip("-").isdecimal() and -999<=int(code)<=255)) and len(words[4])==18 and set(words[4])<=set("01"):
+                          print("D3_R9_OBS "+" ".join(words[1:]),flush=True)
                   elif len(words)==2 and words[0]=="D3_PS_LAUNCH" and words[1] in labels:
                       print("D3_R2_STAGE "+line,flush=True)
                   elif len(words)==4 and words[0]=="D3_PS_PHASE" and words[1] in labels and words[2] in ("enter=True","enter=False") and words[3] in ("returned=True","returned=False"):
@@ -4785,7 +4790,7 @@ jobs:
               text=replace_once(text,line,"PS_SOURCE = "+json.dumps(ps,ensure_ascii=False))
               text=replace_once(text,"    cases=[\"valid\",\"bad_json\",\"untrusted\",\"wrong_name\",\"tampered\",\"wrong_hash\",\"oversize\",\"stall\",\"wrong_image\",\"wrong_cert\"]","    cases=[\"valid\"]")
               return replace_once(text,"                if not obs[\"scope\"] or obs[\"auth\"]!=1: return\n                if case==\"stall\":","                if not obs[\"scope\"] or obs[\"auth\"]!=1: return\n                if case==\"valid\":\n                    # Negative test: actual scoped local TLS request received; no reply sent.\n                    ids=(work/\"tls-pids\").read_text(encoding=\"ascii\")\n                    if len(ids)>21 or not re.fullmatch(r\"[1-9][0-9]{0,9},[1-9][0-9]{0,9}\",ids):return\n                    marker=pathlib.Path(__file__).parent/\"tls-ready\"\n                    tmp_marker=marker.with_suffix(\".tmp\")\n                    tmp_marker.write_text(ids,encoding=\"ascii\")\n                    tmp_marker.replace(marker)\n                    stop.wait(5)\n                    return\n                if case==\"stall\":")
-          FRAME_CASES=["valid","conflict_first","conflict_last","duplicate_length","no_length","negative_length","transfer_and_length","truncated"]
+          FRAME_CASES=["valid","conflict_first","conflict_last","duplicate_length","no_length","negative_length","transfer_and_length","truncated","no_length_clean"]
           def framing_source():
               text=D1_SOURCE
               line=next(x for x in text.splitlines() if x.startswith("PS_SOURCE = "))
@@ -4795,6 +4800,15 @@ jobs:
               text=replace_once(text,"    cases=[\"valid\",\"bad_json\",\"untrusted\",\"wrong_name\",\"tampered\",\"wrong_hash\",\"oversize\",\"stall\",\"wrong_image\",\"wrong_cert\"]","    cases=[\"valid\",\"conflict_first\",\"conflict_last\",\"duplicate_length\",\"no_length\",\"negative_length\",\"transfer_and_length\",\"truncated\"]")
               text=replace_once(text,"                stream.sendall(head+body)","                # Fixed local malformed framing cases, with a valid positive control.\n                prefix=b\"HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n\"\n                n=str(len(body)).encode()\n                high=str(len(body)+20).encode()\n                length=b\"Content-Length: \"\n                close=b\"Connection: close\\r\\n\\r\\n\"\n                if case==\"conflict_first\":head=prefix+length+high+b\"\\r\\n\"+length+n+b\"\\r\\n\"+close\n                elif case==\"conflict_last\":head=prefix+length+n+b\"\\r\\n\"+length+high+b\"\\r\\n\"+close\n                elif case==\"duplicate_length\":head=prefix+length+n+b\"\\r\\ncontent-length: \"+n+b\"\\r\\n\"+close\n                elif case==\"no_length\":head=prefix+close\n                elif case==\"negative_length\":head=prefix+length+b\"-1\\r\\n\"+close\n                elif case==\"transfer_and_length\":\n                    head=prefix+length+n+b\"\\r\\nTransfer-Encoding: chunked\\r\\n\"+close\n                    body=(\"%x\"%len(body)).encode()+b\"\\r\\n\"+body+b\"\\r\\n0\\r\\n\\r\\n\"\n                elif case==\"truncated\":head=prefix+length+high+b\"\\r\\n\"+close\n                stream.sendall(head+body)\n                obs[\"response_sent\"]=True")
               text=replace_once(text,"            wants={\"valid\":\"PASS_ENVELOPE_ONLY\",\"bad_json\":\"HOLD:RAW_PROFILE\",\"oversize\":\"HOLD:PROCESS_RESULT\",\"stall\":\"HOLD_PIPE_DEADLINE\"}\n            ok=common and status==wants[case] and obs[\"accepted\"] and obs[\"tls\"] and obs[\"scope\"] and obs[\"auth\"]==1","            wants={\n                \"valid\":{\"PASS_ENVELOPE_ONLY\"},\n                \"conflict_first\":{\"HOLD:PROCESS_RESULT\",\"HOLD:DUPLICATE_HEADER\"},\n                \"conflict_last\":{\"HOLD:PROCESS_RESULT\",\"HOLD:DUPLICATE_HEADER\"},\n                \"duplicate_length\":{\"HOLD:DUPLICATE_HEADER\",\"HOLD:PROCESS_RESULT\"},\n                \"no_length\":{\"HOLD:LENGTH\"},\n                \"negative_length\":{\"HOLD:PROCESS_RESULT\",\"HOLD:LENGTH\"},\n                \"transfer_and_length\":{\"HOLD:ENCODING\",\"HOLD:PROCESS_RESULT\"},\n                \"truncated\":{\"HOLD:PROCESS_RESULT\",\"HOLD:SIZE\"}\n            }\n            ok=common and status in wants[case] and obs[\"accepted\"] and obs[\"tls\"] and obs[\"scope\"] and obs[\"auth\"]==1 and obs.get(\"response_sent\") is True and not obs[\"io_error\"]")
+              line=next(x for x in text.splitlines() if x.startswith("PS_SOURCE = "))
+              ps=json.loads(line[len("PS_SOURCE = "):])
+              ps=replace_once(ps,"'valid','conflict_first','conflict_last','duplicate_length','no_length','negative_length','transfer_and_length','truncated'","'valid','conflict_first','conflict_last','duplicate_length','no_length','negative_length','transfer_and_length','truncated','no_length_clean'")
+              text=replace_once(text,line,"PS_SOURCE = "+json.dumps(ps,ensure_ascii=False))
+              text=replace_once(text,"    cases=[\"valid\",\"conflict_first\",\"conflict_last\",\"duplicate_length\",\"no_length\",\"negative_length\",\"transfer_and_length\",\"truncated\"]",'    cases='+json.dumps(FRAME_CASES,separators=(",",":")))
+              text=replace_once(text,"                elif case==\"no_length\":head=prefix+close","                elif case in (\"no_length\",\"no_length_clean\"):head=prefix+close")
+              text=replace_once(text,"                obs[\"response_sent\"]=True","                obs[\"response_sent\"]=True\n                if case==\"no_length_clean\":\n                    raw=stream.unwrap()\n                    raw.close()\n                    obs[\"clean_shutdown\"]=True")
+              text=replace_once(text,"                \"no_length\":{\"HOLD:LENGTH\"},","                \"no_length\":{\"HOLD:LENGTH\"},\n                \"no_length_clean\":{\"HOLD:LENGTH\"},")
+              text=replace_once(text,"        passed+=int(ok)","        if case==\"no_length_clean\":ok=ok and obs.get(\"clean_shutdown\") is True\n        if case in (\"no_length\",\"no_length_clean\"):\n            allowed={\"HOLD:LENGTH\",\"HOLD:PROCESS_RESULT\",\"HOLD:SIZE\",\"HOLD:ENCODING\",\"HOLD:DUPLICATE_HEADER\",\"HOLD_PIPE_DEADLINE\",\"PASS_ENVELOPE_ONLY\",\"NO_RESULT\",\"HOLD:HTTP_STATUS\",\"HOLD:HEADER_BOUNDARY\",\"HOLD:MEDIA\",\"HOLD:RAW_PROFILE\",\"HOLD_STDOUT_CAP\",\"HOLD_STDERR_CAP\"}\n            safe_status=status if isinstance(status,str) and status in allowed else \"OTHER\"\n            code=out.get(\"exitCode\")\n            safe_code=str(code) if type(code) is int and -999<=code<=255 else \"OTHER\"\n            checks=(gate,stable,out.get(\"childExited\") is True,out.get(\"versionExited\") is True,not th.is_alive(),not extra,obs[\"accepted\"],obs[\"tls\"],obs[\"scope\"],obs[\"auth\"]==1,obs.get(\"response_sent\") is True,not obs[\"io_error\"],out.get(\"started\") is True,out.get(\"preamble\")==0,out.get(\"envCount\")==4,out.get(\"imageChecked\") is True,out.get(\"stdinSent\") is True,obs.get(\"clean_shutdown\") is True)\n            print(\"D3_R9_FRAME \"+case+\" \"+safe_status+\" \"+safe_code+\" \"+\"\".join(\"1\" if x else \"0\" for x in checks),flush=True)\n        passed+=int(ok)")
               return text
           def run_case(case,work):
               job=new_job();pi=None;child=None;pschild=None
