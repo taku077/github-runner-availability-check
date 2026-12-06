@@ -1990,3 +1990,151 @@ jobs:
               & python -I $fixture
               if($LASTEXITCODE -ne 0){throw 'OUTER_WATCHDOG_FAILED'}
           } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
+
+      - name: RV22-D3E8 generic offline trust policy
+        if: ${{ !cancelled() }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $fixture=Join-Path $env:RUNNER_TEMP 'rv22d3e8-generic-trust-policy.py'
+          $source=@'
+          """Offline synthetic trust-policy test. No production keys, executables, or authorization."""
+          import hashlib
+          import hmac
+          import json
+          import re
+          
+          ROLES = ("helper", "openssl", "python", "reference")
+          SCOPE = "synthetic-verifier-bundle-v1"
+          MAX_META = 4096
+          MAX_ARTIFACT = 1048576
+          
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+          
+          def hex_digest(value):
+              return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+          
+          def number(value):
+              return type(value) is int and 0 <= value <= 2**63-1
+          
+          def canonical(value):
+              return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+          
+          def unique(items):
+              out = {}
+              for key, value in items:
+                  if key in out:
+                      raise ValueError("duplicate")
+                  out[key] = value
+              return out
+          
+          def verify(raw, artifacts, pin_a, pin_b, floor, now):
+              # Both pins and the floor simulate separately authenticated inputs.
+              # Their authenticity and persistence are NOT implemented by this test.
+              if not hex_digest(pin_a) or not hex_digest(pin_b):
+                  return "HOLD_ANCHOR"
+              if not hmac.compare_digest(pin_a, pin_b):
+                  return "HOLD_SPLIT_VIEW"
+              if type(floor) is not tuple or len(floor) != 2 or not number(floor[0]) or floor[0] < 1 or not hex_digest(floor[1]) or not number(now):
+                  return "HOLD_POLICY"
+              if type(raw) is not bytes or not 1 <= len(raw) <= MAX_META:
+                  return "HOLD_INPUT"
+              observed = digest(raw)
+              if not hmac.compare_digest(observed, pin_a):
+                  return "HOLD_MANIFEST"
+              try:
+                  obj = json.loads(raw.decode("ascii"), object_pairs_hook=unique)
+                  if type(obj) is not dict or set(obj) != {"scope", "version", "created", "expires", "artifacts"} or canonical(obj) != raw:
+                      return "HOLD_SCHEMA"
+                  if any(not number(obj[k]) for k in ("version", "created", "expires")) or type(obj["scope"]) is not str:
+                      return "HOLD_SCHEMA"
+                  if obj["scope"] != SCOPE:
+                      return "HOLD_SCOPE"
+                  if obj["version"] < floor[0]:
+                      return "HOLD_ROLLBACK"
+                  if obj["version"] == floor[0] and not hmac.compare_digest(observed, floor[1]):
+                      return "HOLD_EQUIVOCATION"
+                  if obj["version"] > floor[0] + 1:
+                      return "HOLD_VERSION_GAP"
+                  if not obj["created"] <= now < obj["expires"] or not 1 <= obj["expires"] - obj["created"] <= 60:
+                      return "HOLD_TIME"
+                  entries = obj["artifacts"]
+                  if type(entries) is not dict or set(entries) != set(ROLES):
+                      return "HOLD_SCHEMA"
+                  if type(artifacts) is not dict or set(artifacts) != set(ROLES):
+                      return "HOLD_ARTIFACT_SET"
+                  for role in ROLES:
+                      entry, data = entries[role], artifacts[role]
+                      if type(entry) is not dict or set(entry) != {"size", "sha256"} or not number(entry["size"]) or not 1 <= entry["size"] <= MAX_ARTIFACT or not hex_digest(entry["sha256"]):
+                          return "HOLD_SCHEMA"
+                      if type(data) is not bytes or len(data) != entry["size"]:
+                          return "HOLD_ARTIFACT_SIZE"
+                      if not hmac.compare_digest(digest(data), entry["sha256"]):
+                          return "HOLD_ARTIFACT_HASH"
+              except (ValueError, TypeError, RecursionError, OverflowError):
+                  return "HOLD_SCHEMA"
+              return "PASS_SYNTHETIC_ONLY"
+          
+          def main():
+              blobs = {role: ("synthetic-only:" + role).encode("ascii") for role in ROLES}
+              entries = {role: {"size": len(data), "sha256": digest(data)} for role, data in blobs.items()}
+              base = {"scope": SCOPE, "version": 1, "created": 1000, "expires": 1060, "artifacts": entries}
+              old = canonical(base)
+              new = canonical(dict(base, version=2))
+              floor1 = (1, digest(old))
+              floor2 = (2, digest(new))
+              cases = []
+              def add(name, expected, raw=old, data=None, a="auto", b="auto", floor=floor1, now=1030):
+                  if data is None:
+                      data = blobs
+                  if a == "auto":
+                      a = digest(raw)
+                  if b == "auto":
+                      b = digest(raw)
+                  cases.append((name, expected, raw, data, a, b, floor, now))
+              add("valid_current", "PASS_SYNTHETIC_ONLY")
+              add("valid_next", "PASS_SYNTHETIC_ONLY", raw=new)
+              add("valid_advanced_floor", "PASS_SYNTHETIC_ONLY", raw=new, floor=floor2)
+              add("rollback", "HOLD_ROLLBACK", floor=floor2)
+              add("split_view", "HOLD_SPLIT_VIEW", b=digest(new))
+              add("missing_anchor", "HOLD_ANCHOR", a=None)
+              add("missing_second_anchor", "HOLD_ANCHOR", b=None)
+              add("missing_floor", "HOLD_POLICY", floor=None)
+              add("invalid_floor", "HOLD_POLICY", floor=(True, digest(old)))
+              add("missing_time", "HOLD_POLICY", now=None)
+              add("manifest_changed", "HOLD_MANIFEST", raw=new, a=digest(old), b=digest(old))
+              add("same_version_fork", "HOLD_EQUIVOCATION", raw=canonical(dict(base, expires=1059)))
+              add("version_gap", "HOLD_VERSION_GAP", raw=canonical(dict(base, version=3)))
+              add("expired", "HOLD_TIME", now=1060)
+              add("future", "HOLD_TIME", now=999)
+              add("long_validity", "HOLD_TIME", raw=canonical(dict(base, version=2, expires=1061)))
+              add("wrong_scope", "HOLD_SCOPE", raw=canonical(dict(base, version=2, scope="other")))
+              add("duplicate_field", "HOLD_SCHEMA", raw=new.replace(b'"version":2', b'"version":2,"version":2'))
+              add("oversized_metadata", "HOLD_INPUT", raw=b"x"*(MAX_META+1))
+              add("missing_artifact", "HOLD_ARTIFACT_SET", data={k:v for k,v in blobs.items() if k!="helper"})
+              add("extra_artifact", "HOLD_ARTIFACT_SET", data=dict(blobs, other=b"x"))
+              add("truncated_artifact", "HOLD_ARTIFACT_SIZE", data=dict(blobs, helper=b"x"))
+              for role in ROLES:
+                  changed = bytes([blobs[role][0] ^ 1]) + blobs[role][1:]
+                  add("changed_"+role, "HOLD_ARTIFACT_HASH", data=dict(blobs, **{role:changed}))
+              add("unknown_manifest_role", "HOLD_SCHEMA", raw=canonical(dict(base, version=2, artifacts=dict(entries, other=entries["helper"]))))
+              add("invalid_manifest_size", "HOLD_SCHEMA", raw=canonical(dict(base, version=2, artifacts=dict(entries, helper={"size":MAX_ARTIFACT+1,"sha256":entries["helper"]["sha256"]}))))
+              passed = 0
+              for name, want, raw, data, a, b, floor, now in cases:
+                  got = verify(raw, data, a, b, floor, now)
+                  ok = got == want
+                  passed += int(ok)
+                  print(("PASS " if ok else "FAIL ") + name + " " + got, flush=True)
+              print(f"VERIFIER_TRUST_POLICY passed={passed} total={len(cases)} production=BLOCKED", flush=True)
+              if len(cases) != 28 or passed != len(cases):
+                  raise SystemExit(1)
+          
+          if __name__ == "__main__":
+              main()
+          '@
+          try {
+              [IO.File]::WriteAllText($fixture,$source,[Text.UTF8Encoding]::new($false))
+              & python -I $fixture
+              if($LASTEXITCODE -ne 0){throw 'VERIFIER_TRUST_POLICY_FAILED'}
+          } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
