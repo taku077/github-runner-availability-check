@@ -3762,12 +3762,12 @@ jobs:
               if($LASTEXITCODE -ne 0){throw 'RV20_INTEGRATION_FAILED'}
           } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
 
-      - name: RV20-C native identity and signature boundary
+      - name: RV20-C-R1 native identity and signature boundary
         if: ${{ !cancelled() }}
         shell: powershell
         run: |
           $ErrorActionPreference='Stop'
-          $fixture=Join-Path $env:RUNNER_TEMP 'rv20c-generic-fixture.py'
+          $fixture=Join-Path $env:RUNNER_TEMP 'rv20c-r1-generic-fixture.py'
           $source=@'
           """Read-only native file identity and isolated synthetic sharing tests, Windows x64.
           No actual credentials, cloud APIs, system file modification or production authorization.
@@ -3851,7 +3851,7 @@ jobs:
               return False
           def run_ps(exe,script,args,env,cwd):
               p=subprocess.run([str(exe),"-NoProfile","-NonInteractive","-File",str(script),*map(str,args)],
-                               env=env,cwd=cwd,capture_output=True,timeout=20)
+                               env=env,cwd=cwd,stdin=subprocess.DEVNULL,capture_output=True,timeout=20)
               if p.returncode or len(p.stdout)>8192 or p.stderr: raise RuntimeError("PS_PROBE_FAILED")
               return json.loads(p.stdout.decode("ascii").strip())
           def emit(name,ok):
@@ -3875,6 +3875,26 @@ jobs:
               env={"SystemRoot":str(root),"WINDIR":str(root),"TEMP":tmp,"TMP":tmp}
               arch=work/"arch.ps1"
               arch.write_text("[pscustomobject]@{native64=([Environment]::Is64BitProcess -and [Environment]::Is64BitOperatingSystem)} | ConvertTo-Json -Compress",encoding="ascii")
+              # Compare identical probes with controlled stdin; never inherit the full runner environment.
+              minimal=dict(env)
+              try:
+                  baseline=run_ps(ps64,arch,[],minimal,work)
+                  print("PS_MINIMAL result="+("VALID" if baseline=={"native64":True} else "UNEXPECTED"),flush=True)
+              except subprocess.TimeoutExpired:
+                  print("PS_MINIMAL result=TIMEOUT",flush=True)
+              except (RuntimeError,ValueError,OSError):
+                  print("PS_MINIMAL result=ERROR",flush=True)
+              # Fixture-only Windows/PowerShell startup requirements. No tokens or proxy variables.
+              for name in ("USERPROFILE","APPDATA","LOCALAPPDATA","PROGRAMDATA","ALLUSERSPROFILE",
+                           "PROGRAMFILES","PROGRAMFILES(X86)","PROGRAMW6432","COMMONPROGRAMFILES",
+                           "COMMONPROGRAMFILES(X86)","COMMONPROGRAMW6432","PUBLIC","HOMEDRIVE","HOMEPATH",
+                           "USERNAME","USERDOMAIN","COMPUTERNAME","OS","PROCESSOR_ARCHITECTURE","PATHEXT"):
+                  value=os.environ.get(name)
+                  if value: env[name]=value
+              env["COMSPEC"]=str(system/"cmd.exe")
+              env["PATH"]=os.pathsep.join((str(system),str(root),str(ps64.parent)))
+              # Deliberately do not supply caller-controlled PSModulePath.
+              print("PS_EXPANDED variableCount="+str(len(env)),flush=True)
               passed+=emit("native_ps64",run_ps(ps64,arch,[],env,work)=={"native64":True})
               passed+=emit("reject_ps32",run_ps(ps32,arch,[],env,work)=={"native64":False})
               # Only temporary synthetic files are subjected to write/delete access probes.
