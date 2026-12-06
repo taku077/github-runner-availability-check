@@ -5030,6 +5030,57 @@ jobs:
                   ok=run_external_deadline(pathlib.Path(tmp))
                   print("CURL_OUTER_DEADLINE passed="+str(int(ok))+" total=1",flush=True)
                   if not ok:raise SystemExit("CURL_OUTER_DEADLINE_FAILED")
+          
+          # Generic shared accepted-byte budget variant, isolated from earlier regression cases.
+          def shared_budget_source():
+              text=D1_SOURCE
+              line=next(x for x in text.splitlines() if x.startswith('PS_SOURCE = '))
+              ps=json.loads(line[len('PS_SOURCE = '):])
+              ps=replace_once(ps,"    $streams=@($Process.StandardOutput.BaseStream,$Process.StandardError.BaseStream)","    if($script:budgetUsed -gt $script:budgetCap){throw 'BUDGET_STATE'}\n    $streams=@($Process.StandardOutput.BaseStream,$Process.StandardError.BaseStream)")
+              ps=replace_once(ps,"[Math]::Min(4096,$caps[$i]+1)","[int][Math]::Min([Math]::Min(4096,$caps[$i]+1),$script:budgetCap-$script:budgetUsed+1)")
+              ps=replace_once(ps,"                $stores[$i].Write($buffers[$i],0,$n)","                if($n -gt ($script:budgetCap-$script:budgetUsed)){\n                    $script:budgetRejected=$true\n                    return [pscustomobject]@{status='HOLD_SHARED_CAP'}\n                }\n                $stores[$i].Write($buffers[$i],0,$n)\n                $script:budgetUsed += $n")
+              ps=replace_once(ps,"[Math]::Min(4096,$remaining)","[int][Math]::Min([Math]::Min(4096,$remaining),$script:budgetCap-$script:budgetUsed+1)")
+              ps=replace_once(ps,"$vp=$null;$p=$null;$clock=[Diagnostics.Stopwatch]::StartNew()","$vp=$null;$p=$null;$clock=[Diagnostics.Stopwatch]::StartNew()\n    $script:budgetCap=90112L;$script:budgetUsed=0L;$script:budgetRejected=$false\n    $o | Add-Member -NotePropertyName acceptedResponses -NotePropertyValue 0\n    $o | Add-Member -NotePropertyName versionBytes -NotePropertyValue 0\n    $o | Add-Member -NotePropertyName budgetUsed -NotePropertyValue 0\n    $o | Add-Member -NotePropertyName budgetCap -NotePropertyValue 0\n    $o | Add-Member -NotePropertyName budgetRejected -NotePropertyValue $false")
+              ps=replace_once(ps,"'stall','wrong_image')){throw 'CASE'}","'stall','wrong_image','budget_over')){throw 'CASE'}")
+              ps=replace_once(ps,"        $targetHost='service.invalid';","        $o.versionBytes=$script:budgetUsed\n        if($o.versionBytes -ne $vc.data.Length -or $o.versionBytes -lt 1){throw 'VERSION_ACCOUNTING'}\n        $script:budgetCap=$o.versionBytes+288\n        if($Case -ceq 'budget_over'){$script:budgetCap--}\n        for($requestIndex=0;$requestIndex -lt 2;$requestIndex++){\n        if($clock.ElapsedMilliseconds -ge 10000){$o.status='HOLD_PIPE_DEADLINE';return $o}\n        if((Get-FixtureReadOnlySha256 $curlPath) -cne $Pin){$o.status='HOLD_RECHECK';return $o}\n        $targetHost='service.invalid';")
+              ps=replace_once(ps,"        if($r.status -cne 'PASS_ENVELOPE_ONLY'){$o.status+=':'+$r.reason}\n        return $o","        if($r.status -cne 'PASS_ENVELOPE_ONLY'){$o.status+=':'+$r.reason;return $o}\n        if($cap.data.Length -ne 144 -or $script:budgetUsed -ne ($o.versionBytes+($requestIndex+1)*144)){throw 'RESPONSE_ACCOUNTING'}\n        $o.acceptedResponses++\n        $o.childExited=Close-FixtureProcess $p\n        $p=$null\n        if(-not $o.childExited){$o.status='HOLD_CHILD_EXIT';return $o}\n        }\n        return $o")
+              ps=replace_once(ps,"    finally{$o.childExited=Close-FixtureProcess $p;$o.versionExited=Close-FixtureProcess $vp}","    finally{\n        $closed=Close-FixtureProcess $p\n        $o.childExited=$o.childExited -and $closed\n        $o.versionExited=Close-FixtureProcess $vp\n        $o.budgetUsed=$script:budgetUsed;$o.budgetCap=$script:budgetCap;$o.budgetRejected=$script:budgetRejected\n    }")
+              text=replace_once(text,line,'PS_SOURCE = '+json.dumps(ps,ensure_ascii=False))
+              text=replace_once(text,"    cases=[\"valid\",\"bad_json\",\"untrusted\",\"wrong_name\",\"tampered\",\"wrong_hash\",\"oversize\",\"stall\",\"wrong_image\",\"wrong_cert\"]","    cases=[\"valid\",\"budget_over\"]")
+              text=replace_once(text,"        stop=threading.Event()\n        with socket.socket","        second=dict(accepted=False,tls=False,request=False,auth=0,scope=False,io_error=False)\n        def serve_pair(listener):\n            serve(listener,ctx,case,obs,stop)\n            if not stop.is_set():serve(listener,ctx,case,second,stop)\n        stop=threading.Event()\n        with socket.socket")
+              text=replace_once(text,"th=threading.Thread(target=serve,args=(listener,ctx,case,obs,stop),daemon=True)","th=threading.Thread(target=serve_pair,args=(listener,),daemon=True)")
+              text=replace_once(text,"            wants={\"valid\":\"PASS_ENVELOPE_ONLY\",\"bad_json\":\"HOLD:RAW_PROFILE\",\"oversize\":\"HOLD:PROCESS_RESULT\",\"stall\":\"HOLD_PIPE_DEADLINE\"}","            wants={\"valid\":\"PASS_ENVELOPE_ONLY\",\"budget_over\":\"HOLD_SHARED_CAP\"}")
+              text=replace_once(text,"        passed+=int(ok)\n        print((\"PASS_D1 \"","        v=out.get(\"versionBytes\",0);used=out.get(\"budgetUsed\",-1);cap=out.get(\"budgetCap\",-1)\n        second_ok=second[\"accepted\"] and second[\"tls\"] and second[\"scope\"] and second[\"auth\"]==1\n        bounded=isinstance(v,int) and v>0 and v+144<=used<=cap and cap==v+288-(case==\"budget_over\")\n        exact=(out.get(\"acceptedResponses\")==2 and used==cap and out.get(\"budgetRejected\") is False) if case==\"valid\" else (out.get(\"acceptedResponses\")==1 and out.get(\"budgetRejected\") is True)\n        ok=ok and second_ok and bounded and exact\n        print(\"CURL_BUDGET_OBS \"+case+\" second=\"+str(second_ok)+\" bounded=\"+str(bounded)+\" exact=\"+str(exact),flush=True)\n        passed+=int(ok)\n        print((\"PASS_D1 \"")
+              compile(text,'<synthetic-shared-budget>','exec')
+              return text
+          
+          def run_shared_budget(work):
+              job=new_job();pi=None
+              try:
+                  (work/"d1.py").write_text(shared_budget_source(),encoding="utf-8")
+                  script=work/"worker.py"
+                  script.write_text("import contextlib,runpy,pathlib\np=pathlib.Path(__file__).parent\nwith (p/'result.log').open('w',encoding='utf-8') as f, contextlib.redirect_stdout(f), contextlib.redirect_stderr(f):\n    runpy.run_path(str(p/'d1.py'),run_name='__main__')\n",encoding="ascii")
+                  pi,stage=spawn(job,script,work)
+                  if pi is None or not in_job(pi.hProcess,job) or wait(pi.hProcess,0)!=WAIT_TIMEOUT or stats(job)[1]!=1:return False
+                  if resume(pi.hThread)!=1:raise RuntimeError("BUDGET_RESUME")
+                  if wait(pi.hProcess,40000)!=WAIT_OBJECT_0:return False
+                  code=finish(pi);drained=drain(job)
+                  lines=log_summary(work)
+                  expected={"valid","budget_over"}
+                  observed=[x.split()[1] for x in lines if x.startswith("PASS_D1 ") and len(x.split())>1]
+                  for case in sorted(expected):
+                      for line in lines:
+                          if line=="CURL_BUDGET_OBS "+case+" second=True bounded=True exact=True":print(line,flush=True)
+                  ok=(code==0 and drained and stats(job)[1]==0 and len(observed)==2 and set(observed)==expected
+                      and lines.count("D1_INTEGRATION passed=2 total=2")==1
+                      and all(lines.count("CURL_BUDGET_OBS "+case+" second=True bounded=True exact=True")==1 for case in expected))
+                  print("CURL_SHARED_BUDGET passed="+str(len(observed) if ok else 0)+" total=2",flush=True)
+                  return ok
+              finally:cleanup(job,pi,None)
+          
+          if __name__=="__main__":
+              with tempfile.TemporaryDirectory(prefix="curl-shared-budget-") as tmp:
+                  if not run_shared_budget(pathlib.Path(tmp)):raise SystemExit("CURL_SHARED_BUDGET_FAILED")
           '@
           try {
               [IO.File]::WriteAllText($fixture,$source,[Text.UTF8Encoding]::new($false))
