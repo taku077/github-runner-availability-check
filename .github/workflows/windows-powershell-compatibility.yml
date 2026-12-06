@@ -4921,6 +4921,109 @@ jobs:
                       print(("PASS_D3 " if ok else "FAIL_D3 ")+case,flush=True)
               print(f"D3_BOUNDARY passed={passed} total=5",flush=True)
               if passed!=5:raise SystemExit("D3_BOUNDARY_FAILED")
+          
+          
+          # Separate generic deadline case; all preceding R10 regression cases stay intact.
+          # Longer *synthetic-only* internal deadlines ensure the outer clock is tested.
+          def external_deadline_source():
+              text=abort_source()
+              line=next(x for x in text.splitlines() if x.startswith("PS_SOURCE = "))
+              ps=json.loads(line[len("PS_SOURCE = "):])
+              ps=replace_once(ps,"--connect-timeout 3 --max-time 5 --max-filesize 65536","--connect-timeout 3 --max-time 30 --max-filesize 65536")
+              ps=replace_once(ps,"        $deadline=10000","        $deadline=35000")
+              text=replace_once(text,line,"PS_SOURCE = "+json.dumps(ps,ensure_ascii=False))
+              text=replace_once(text,"                    stop.wait(5)","                    stop.wait(40)")
+              return replace_once(text,"cwd=work,env=env,capture_output=True,timeout=18)","cwd=work,env=env,capture_output=True,timeout=45)")
+          
+          class DeadlinePidList(c.Structure):
+              _fields_=[("assigned",w.DWORD),("listed",w.DWORD),("ids",c.c_size_t*16)]
+          
+          def deadline_members(job):
+              v=DeadlinePidList()
+              checked(query(job,3,c.byref(v),c.sizeof(v),None))
+              ids=set(v.ids[:v.listed])
+              if not 1<=v.listed<=16 or v.assigned!=v.listed or len(ids)!=v.listed or 0 in ids:
+                  raise RuntimeError("DEADLINE_PID_LIST")
+              return ids
+          
+          def deadline_code(handle):
+              x=w.DWORD();checked(exit_code(handle,c.byref(x)));return x.value
+          
+          def run_external_deadline(work):
+              # Deadline starts before writing fixture or creating the worker.
+              end=time.monotonic()+12
+              job=new_job();pi=None;members={}
+              try:
+                  (work/"d1.py").write_text(external_deadline_source(),encoding="utf-8")
+                  script=work/"worker.py"
+                  script.write_text("import contextlib,runpy,pathlib\np=pathlib.Path(__file__).parent\nwith (p/'result.log').open('w',encoding='utf-8') as f, contextlib.redirect_stdout(f), contextlib.redirect_stderr(f):\n    runpy.run_path(str(p/'d1.py'),run_name='__main__')\n",encoding="ascii")
+                  if time.monotonic()>=end:return False
+                  pi,stage=spawn(job,script,work)
+                  if pi is None or not in_job(pi.hProcess,job) or not image_is(pi.hProcess,sys.executable) or wait(pi.hProcess,0)!=WAIT_TIMEOUT or stats(job)[1]!=1:
+                      raise RuntimeError("DEADLINE_ROOT")
+                  if time.monotonic()>=end:return False
+                  if resume(pi.hThread)!=1:raise RuntimeError("DEADLINE_RESUME")
+                  marker=work/"tls-ready"
+                  while not marker.is_file() and time.monotonic()<end and wait(pi.hProcess,0)==WAIT_TIMEOUT:
+                      time.sleep(.005)
+                  if not marker.is_file() or time.monotonic()>=end:return False
+                  with marker.open("rb") as handle:raw=handle.read(22)
+                  if not 1<=len(raw)<=21:return False
+                  ids=raw.decode("ascii").split(",")
+                  if len(ids)!=2 or not all(x.isascii() and x.isdecimal() and 0<int(x)<=4294967295 for x in ids):return False
+                  psid,curlid=map(int,ids)
+                  known={pi.dwProcessId,psid,curlid}
+                  if len(known)!=3:return False
+                  actual=deadline_members(job)
+                  if not known<=actual or stats(job)[1]!=len(actual):return False
+                  system=pathlib.Path(os.environ["SystemRoot"])/"System32"
+                  expected={pi.dwProcessId:pathlib.Path(sys.executable),psid:system/"WindowsPowerShell"/"v1.0"/"powershell.exe",curlid:system/"curl.exe"}
+                  # Historical R10 may own a console host. Classify and retain a real handle
+                  # for each additional member, never accept an unclassified process.
+                  for pid in actual:
+                      h=pi.hProcess if pid==pi.dwProcessId else proc_handle(pid)
+                      members[pid]=h
+                      path=expected.get(pid,system/"conhost.exe")
+                      if not in_job(h,job) or wait(h,0)!=WAIT_TIMEOUT or not image_is(h,path):
+                          print("EXTERNAL_DEADLINE scope=False",flush=True)
+                          return False
+                  if deadline_members(job)!=actual or time.monotonic()>=end:return False
+                  print("EXTERNAL_DEADLINE ready=True known=3 extraConsolePaths="+str(len(actual-known)),flush=True)
+                  # Do not reset the clock on the marker or rely on the worker's timeout.
+                  while time.monotonic()<end:
+                      if wait(pi.hProcess,0)!=WAIT_TIMEOUT:return False
+                      time.sleep(min(.005,max(0,end-time.monotonic())))
+                  live=deadline_members(job)==actual and stats(job)[1]==len(actual)
+                  live=live and all(in_job(h,job) and wait(h,0)==WAIT_TIMEOUT for h in members.values())
+                  # Even on scope failure, stop only the job created by this test.
+                  checked(terminate(job,90))
+                  cleanup_end=time.monotonic()+5
+                  while time.monotonic()<cleanup_end:
+                      if stats(job)[1]==0 and all(wait(h,0)==WAIT_OBJECT_0 for h in members.values()):break
+                      time.sleep(.005)
+                  drained=stats(job)[1]==0 and all(wait(h,0)==WAIT_OBJECT_0 for h in members.values())
+                  codes=drained and all(deadline_code(members[pid])==90 for pid in known)
+                  print("EXTERNAL_DEADLINE expired=True live="+str(live)+" drained="+str(drained)+" knownExit90="+str(codes),flush=True)
+                  return live and drained and codes
+              finally:
+                  try:
+                      if pi is not None and (wait(pi.hProcess,0)!=WAIT_OBJECT_0 or stats(job)[1]!=0):
+                          checked(terminate(job,91))
+                          until=time.monotonic()+5
+                          while time.monotonic()<until and (wait(pi.hProcess,0)!=WAIT_OBJECT_0 or stats(job)[1]!=0 or any(wait(h,0)!=WAIT_OBJECT_0 for h in members.values())):time.sleep(.005)
+                          if wait(pi.hProcess,0)!=WAIT_OBJECT_0 or stats(job)[1]!=0 or any(wait(h,0)!=WAIT_OBJECT_0 for h in members.values()):
+                              raise RuntimeError("EXTERNAL_CLEANUP_UNCONFIRMED")
+                  finally:
+                      for pid,h in members.items():
+                          if pi is None or pid!=pi.dwProcessId:close(h)
+                      if pi is not None:close(pi.hThread);close(pi.hProcess)
+                      close(job)
+          
+          if __name__=="__main__":
+              with tempfile.TemporaryDirectory(prefix="external-deadline-") as tmp:
+                  ok=run_external_deadline(pathlib.Path(tmp))
+                  print("CURL_OUTER_DEADLINE passed="+str(int(ok))+" total=1",flush=True)
+                  if not ok:raise SystemExit("CURL_OUTER_DEADLINE_FAILED")
           '@
           try {
               [IO.File]::WriteAllText($fixture,$source,[Text.UTF8Encoding]::new($false))
