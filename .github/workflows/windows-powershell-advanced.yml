@@ -666,6 +666,119 @@ jobs:
               & python -I $fixture
               if($LASTEXITCODE -ne 0){throw 'REFERENCE_BOUNDARY_FAILED'}
           } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
+      - name: RV22-D3E4 signed synthetic capture binding
+        if: ${{ !cancelled() }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $fixture=Join-Path $env:RUNNER_TEMP ('signed-capture-'+[Guid]::NewGuid().ToString('N')+'.py')
+          $source=@'
+          """Synthetic signed capture reference binding. Offline only; no production authorization."""
+          import hashlib, hmac, json, re, shutil, subprocess, tempfile
+          from pathlib import Path
+          
+          ANCHOR="d539339450032085e21b5a40dd9565f26aa10af8078b2e2a194d60d1f5bc241b"
+          PUBLIC=bytes.fromhex("302a300506032b657003210055c5f60446ad78a8818f9853b726f0befe3033eb9beb740bf4bce223acff7c20")
+          OTHER=bytes.fromhex("302a300506032b65700321001454c45db9821aa4eac4948d7f3d0bb46c2ac1ce0bd2fa535f28570c95996a14")
+          OTHER_SIG=bytes.fromhex("40fc89512795fc8d2e38ad943b55aa8fba0b7b7021d535439b5fbb3a38e8e3ee9ce599664accf6542b292c1e1a296c38be8f48a3ee83167a3417367d155f6908")
+          SIG={"first":"4cf856801d9ad309c013ee3fb92a5405084ced50eeff21c6bb56e20889e9bb7a11f8b20226dd664cca00605320696035f7cd96808aa99af1a3b0796a71c4770d","second":"67787a43feb782529b153655df7a6e0bd614fcf2c646e78e3114259ed17f8172c99e5496a37cbf09f6200d7a99a44a78f7aada9452b93c5610fd5dbd61ba6208","wrong_scope":"fb4b5452213b214c0c9d9c3bf26c0d81bd7614d602fd936ff5f23b7d3e43a43a2d8bb74f072d27dd11d0a5e4140c2ec69822564726a5af7ca09c4e420ec33307","wrong_method":"dad7d6e202cd6eadfe224ded64143fbfa1a55882a4ae823998042abfca9fec3f5375c0a02d4d5173478d41467b39bbf6355e855f941d584e5e1eaa38fb139104","wrong_authority":"73578344bef3a47edbb2c387b80f06a51320ffe665936938b98d778a268e8768797b922e6dfe5c174a3bada689a1015ccdcae6f67b19890d2bdcd23ada10c407","wrong_path":"2fd73071ae1f2b04ffe70d44e445114cdd766921741d0ac4c3255e26dfc25fa798dc4069828dee25b3d3646918d1009782e965b176824b5d12042c0200f5a10e","wrong_nonce":"b01266f833e26e203a34e6648eac2f5cbdb06a72bc17994b76e9aeda1e6c9714f1de65a8ff9ca841403d5316580a1b85b1a2145df5a52c5642fef45e923d0306","wrong_seq":"7c07dc9246ef8aefebea2f14ab18db3f35d2acae0e873ae898e6513552e09ceed5743d7ef67ac7a7d057775bb12e71708c14a86c73e5dc56254d4c5da0c24703","expired":"8b58d0c1dee2db00c9914765f2e6c2b877a1f2a4e0820cc7ab2c45208208fb7c8bcce8b13d7c1f2e2c0abe9e75c1732b3c3e303786fc745efe410b8f0377390c","future":"3aae72e11cea608a62eea98052936c82008dc7cff03c42a43debfe0c65755e6187027443b1bf4f09e4a6374043d810c3e7831ddf5ba139a3de1bde1b77227503","long_window":"6fc31b3d9b6f3227a8d1f485b4e99edf98f7a70a0c3b50379872f0d3e8057f9427d42b5817891671ad89ed5940e7be8b49814b310f30ec66923a6df2dc593f00","wrong_digest":"d388cd44aa5f8118fb5aee6a332e9371fdbcfbed8e59420fdc0cab01018b3feb102200d2cf5d2ed9049624a9d66d260a38c20f166ff20a44be2127ee657f5102","wrong_size":"c50f5b4ad69c8b8f45710d169473e70a1fa5824576596c4d0a788b8a0f6f1603cfaf08b3d94c823c5c6ce20ff32503258aac324bfabcfae560c22d952a18890a","duplicate":"87c42bc93bbcd603e1d968e44c2fb250867121d914768837bb360f6485f0731bea02e32ac70b5b42d17940cd7ec21ef6122e1edaa1a389242bc8c66a042b3906"}
+          RAW=b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 54\r\nConnection: close\r\n\r\n"+b'{"success":true,"errors":[],"messages":[],"result":{}}'
+          BASE={"schema":1,"scope":"synthetic-response-v1","method":"GET","authority":"service.invalid","path":"/v1/check","sequence":1,"nonce":"1"*32,"created":1000,"expires":1060,"size":144,"sha256":"72e5d7d539ed9320f88b62f03b653c7aef27705e9024bae4016cf058295f65d3"}
+          FIELDS=frozenset(BASE)
+          def canonical(obj):
+              return json.dumps(obj,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii")
+          def pairs(items):
+              out={}
+              for k,v in items:
+                  if k in out:raise ValueError("duplicate")
+                  out[k]=v
+              return out
+          def check(message,signature,key,anchor,capture,now,expected_seq,expected_nonce,seen,exe):
+              # Anchor/time/sequence/nonce simulate independent inputs, not real independent policy.
+              if type(anchor) is not str or not re.fullmatch(r"[0-9a-f]{64}",anchor):return "HOLD_ANCHOR"
+              if type(key) is not bytes or len(key)!=44 or not hmac.compare_digest(hashlib.sha256(key).hexdigest(),anchor):return "HOLD_ANCHOR"
+              if type(message) is not bytes or not 1<=len(message)<=4096 or type(signature) is not bytes or len(signature)!=64:return "HOLD_INPUT"
+              if type(now) is not int or not 0<=now<=2**63-1 or type(expected_seq) is not int or not 1<=expected_seq<=2 or type(expected_nonce) is not str or not re.fullmatch(r"[0-9a-f]{32}",expected_nonce) or type(seen) is not set or len(seen)>2:return "HOLD_POLICY"
+              if any(type(n) is not str or not re.fullmatch(r"[0-9a-f]{32}",n) for n in seen):return "HOLD_POLICY"
+              try:
+                  with tempfile.TemporaryDirectory(prefix="signed-capture-") as d:
+                      p=Path(d)
+                      for n,v in (("key.der",key),("message",message),("sig",signature)):(p/n).write_bytes(v)
+                      run=subprocess.run([exe,"pkeyutl","-verify","-rawin","-pubin","-keyform","DER","-inkey",str(p/"key.der"),"-in",str(p/"message"),"-sigfile",str(p/"sig")],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5)
+                      if run.returncode!=0:return "HOLD_SIGNATURE"
+              except (OSError,subprocess.TimeoutExpired):return "HOLD_VERIFIER"
+              try:
+                  obj=json.loads(message.decode("ascii"),object_pairs_hook=pairs)
+                  if type(obj) is not dict or set(obj)!=FIELDS or canonical(obj)!=message:return "HOLD_SCHEMA"
+                  if any(type(obj[k]) is not int for k in ("schema","sequence","created","expires","size")):return "HOLD_SCHEMA"
+                  if any(type(obj[k]) is not str for k in ("scope","method","authority","path","nonce","sha256")):return "HOLD_SCHEMA"
+                  if obj["schema"]!=1 or any(obj[k]!=BASE[k] for k in ("scope","method","authority","path")):return "HOLD_SCOPE"
+                  if not re.fullmatch(r"[0-9a-f]{32}",obj["nonce"]) or not re.fullmatch(r"[0-9a-f]{64}",obj["sha256"]):return "HOLD_SCHEMA"
+                  if obj["nonce"] in seen:return "HOLD_REPLAY"
+                  if obj["sequence"]!=expected_seq:return "HOLD_SEQUENCE"
+                  if not hmac.compare_digest(obj["nonce"],expected_nonce):return "HOLD_NONCE"
+                  if not 0<=obj["created"]<=now<obj["expires"]<=2**63-1 or not 1<=obj["expires"]-obj["created"]<=60:return "HOLD_TIME"
+                  if type(capture) is not bytes or not 1<=obj["size"]<=81920 or len(capture)!=obj["size"]:return "HOLD_SIZE"
+                  if not hmac.compare_digest(hashlib.sha256(capture).hexdigest(),obj["sha256"]):return "HOLD_HASH"
+              except (ValueError,TypeError,RecursionError):return "HOLD_SCHEMA"
+              # Only accepted nonces are consumed, in one in-memory synthetic session.
+              seen.add(obj["nonce"])
+              return "PASS_SIGNED_SYNTHETIC_ONLY"
+          
+          def main():
+              exe=shutil.which("openssl")
+              if not exe:raise SystemExit("HOLD_VERIFIER")
+              if len(RAW)!=144 or hashlib.sha256(RAW).hexdigest()!=BASE["sha256"]:raise SystemExit("FIXTURE_INTEGRITY")
+              variants={"first":canonical(BASE),"second":canonical(dict(BASE,sequence=2,nonce="2"*32)),
+                  "wrong_scope":canonical(dict(BASE,scope="other")),"wrong_method":canonical(dict(BASE,method="POST")),
+                  "wrong_authority":canonical(dict(BASE,authority="other.invalid")),"wrong_path":canonical(dict(BASE,path="/v1/other")),
+                  "wrong_nonce":canonical(dict(BASE,nonce="3"*32)),"wrong_seq":canonical(dict(BASE,sequence=3)),
+                  "expired":canonical(dict(BASE,expires=1030)),"future":canonical(dict(BASE,created=1031,expires=1090)),
+                  "long_window":canonical(dict(BASE,expires=1061)),"wrong_digest":canonical(dict(BASE,sha256="0"*64)),
+                  "wrong_size":canonical(dict(BASE,size=145)),"duplicate":canonical(BASE).replace(b'"schema":1',b'"schema":1,"schema":1')}
+              if set(variants)!=set(SIG):raise SystemExit("FIXTURE_VECTORS")
+              msg=variants["first"];sig=bytes.fromhex(SIG["first"])
+              expected={"wrong_scope":"HOLD_SCOPE","wrong_method":"HOLD_SCOPE","wrong_authority":"HOLD_SCOPE","wrong_path":"HOLD_SCOPE",
+                  "wrong_nonce":"HOLD_NONCE","wrong_seq":"HOLD_SEQUENCE","expired":"HOLD_TIME","future":"HOLD_TIME",
+                  "long_window":"HOLD_TIME","wrong_digest":"HOLD_HASH","wrong_size":"HOLD_SIZE","duplicate":"HOLD_SCHEMA"}
+              passed=0;total=0
+              def test(name,want,m=msg,s=sig,k=PUBLIC,a=ANCHOR,c=RAW,t=1030,seq=1,nonce="1"*32,seen=None):
+                  nonlocal passed,total
+                  if seen is None:seen=set()
+                  before=set(seen)
+                  got=check(m,s,k,a,c,t,seq,nonce,seen,exe)
+                  state_ok=seen==(before|{nonce} if want=="PASS_SIGNED_SYNTHETIC_ONLY" else before)
+                  ok=got==want and state_ok
+                  total+=1;passed+=int(ok)
+                  print(("PASS " if ok else "FAIL ")+name+" "+got+" state="+str(state_ok),flush=True)
+              session=set()
+              test("first","PASS_SIGNED_SYNTHETIC_ONLY",seen=session)
+              test("replay_first","HOLD_REPLAY",seen=session)
+              test("second","PASS_SIGNED_SYNTHETIC_ONLY",m=variants["second"],s=bytes.fromhex(SIG["second"]),seq=2,nonce="2"*32,seen=session)
+              test("replay_second","HOLD_REPLAY",m=variants["second"],s=bytes.fromhex(SIG["second"]),seq=2,nonce="2"*32,seen=session)
+              test("out_of_order","HOLD_SEQUENCE",m=variants["second"],s=bytes.fromhex(SIG["second"]))
+              for n,want in expected.items():test(n,want,m=variants[n],s=bytes.fromhex(SIG[n]))
+              test("body_changed","HOLD_HASH",c=RAW.replace(b'"result":{}',b'"result":[]'))
+              test("header_changed","HOLD_HASH",c=RAW.replace(b"Content-Type:",b"content-Type:"))
+              test("truncated","HOLD_SIZE",c=RAW[:-1])
+              test("bad_signature","HOLD_SIGNATURE",s=OTHER_SIG)
+              test("substitute_key","HOLD_ANCHOR",k=OTHER,s=OTHER_SIG)
+              test("missing_anchor","HOLD_ANCHOR",a=None)
+              test("manifest_tamper","HOLD_SIGNATURE",m=msg.replace(b'"sequence":1',b'"sequence":2'))
+              test("missing_time","HOLD_POLICY",t=None)
+              test("missing_nonce","HOLD_POLICY",nonce=None)
+              test("missing_sequence","HOLD_POLICY",seq=None)
+              test("missing_signature","HOLD_INPUT",s=b"")
+              test("oversized_manifest","HOLD_INPUT",m=b"x"*4097)
+              print(f"SIGNED_CAPTURE_BINDING passed={passed} total={total} production=BLOCKED",flush=True)
+              if total!=29 or passed!=total:raise SystemExit("SIGNED_CAPTURE_BINDING_FAILED")
+          if __name__=="__main__":main()
+          '@
+          try {
+              [IO.File]::WriteAllText($fixture,$source,[Text.UTF8Encoding]::new($false))
+              & python -I $fixture
+              if($LASTEXITCODE -ne 0){throw 'SIGNED_CAPTURE_BINDING_FAILED'}
+          } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
       - name: RV22-D3B generic bounded Windows pipe fixture
         if: always()
         shell: powershell
