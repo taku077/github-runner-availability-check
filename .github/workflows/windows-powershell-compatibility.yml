@@ -3527,7 +3527,7 @@ jobs:
               if($n -lt 1 -or $n -gt 65536 -or $Capture.Length-$offset -ne $n){return [pscustomobject]@{status='HOLD';reason='SIZE'}}
               if($n -ge 3 -and $Capture[$offset] -eq 239 -and $Capture[$offset+1] -eq 187 -and $Capture[$offset+2] -eq 191){return [pscustomobject]@{status='HOLD';reason='BOM'}}
               try{$body=[Text.UTF8Encoding]::new($false,$true).GetString($Capture,$offset,$n)}catch{return [pscustomobject]@{status='HOLD';reason='UTF8'}}
-              $profile=Test-StrictJsonText $body ($Route -cin @('old_version','script_settings'))
+              $profile=Test-StrictJsonText $body ($Route -cin @('old_version','settings'))
               if($profile.status -ceq 'ERROR'){return [pscustomobject]@{status='ERROR';reason='RAW_PROFILE_ERROR'}}
               if($profile.status -cne 'PASS_PROFILE_ONLY'){return [pscustomobject]@{status='HOLD';reason='RAW_PROFILE'}}
               try{$parsed=ConvertFrom-Json -InputObject $body}catch{return [pscustomobject]@{status='ERROR';reason='JSON_CONVERSION'}}
@@ -3592,8 +3592,8 @@ jobs:
           $cases=@(
               @{id='valid';b=$good;r='settings';want='PASS_ENVELOPE_ONLY'},
               @{id='allowed_annotations';b=$annotation;r='old_version';want='PASS_ENVELOPE_ONLY'},
-              @{id='allowed_settings_annotations';b=$annotation;r='script_settings';want='PASS_ENVELOPE_ONLY'},
-              @{id='wrong_route';b=$annotation;r='settings';want='HOLD:RAW_PROFILE'},
+              @{id='allowed_settings_annotations';b=$annotation;r='settings';want='PASS_ENVELOPE_ONLY'},
+              @{id='wrong_route';b=$annotation;r='script_settings';want='HOLD:RAW_PROFILE'},
               @{id='unknown_route';b=$good;r='unknown';want='HOLD:ROUTE_PROFILE'},
               @{id='escaped_annotation';b='{"success":true,"errors":[],"messages":[],"result":{"annotations":{"workers\u002fmessage":"x"}}}';r='old_version';want='PASS_ENVELOPE_ONLY'},
               @{id='wrong_scope';b='{"success":true,"errors":[],"messages":[],"result":{"workers/message":"x"}}';r='old_version';want='HOLD:RAW_PROFILE'},
