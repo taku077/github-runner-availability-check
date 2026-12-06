@@ -4044,3 +4044,301 @@ jobs:
               & python -I $fixture
               if($LASTEXITCODE -ne 0){throw 'NATIVE_BOUNDARY_FAILED'}
           } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
+
+      - name: RV20-D1 held executable and isolated TLS
+        if: ${{ !cancelled() }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $fixture=Join-Path $env:RUNNER_TEMP 'rv20d1-generic-fixture.py'
+          $source=@'
+          """Generic synthetic TLS test only. No real credentials or cloud endpoints."""
+          import hashlib, json, os, pathlib, select, shutil, socket, ssl, subprocess, tempfile, threading
+          PS_SOURCE = "param([string]$Case,[int]$Port,[string]$Pin,[string]$Work)\n$ErrorActionPreference='Stop'\nfunction Test-StrictJsonText([string]$Text,[bool]$AllowAnnotations=$false) {\n    $ErrorActionPreference='Stop'\n    $state=@{pos=0; nodes=0}\n    function Reject([string]$code) { throw [System.FormatException]::new($code) }\n    function Peek { if ($state.pos -ge $Text.Length) { return '' }; return [string]$Text[$state.pos] }\n    function Skip {\n        while ($state.pos -lt $Text.Length -and @(32,9,10,13) -contains [int][char]$Text[$state.pos]) { $state.pos++ }\n    }\n    function Take([string]$expected) {\n        Skip\n        if ((Peek) -cne $expected) { Reject 'SYNTAX' }\n        $state.pos++\n    }\n    $timeout=[TimeSpan]::FromMilliseconds(200)\n    $quoted=[regex]::new('\\G\"(?:[^\"\\\\\\x00-\\x1F]|\\\\(?:[\"\\\\/bfnrt]|u[0-9a-fA-F]{4}))*\"',[System.Text.RegularExpressions.RegexOptions]::CultureInvariant,$timeout)\n    $number=[regex]::new('\\G-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?',[System.Text.RegularExpressions.RegexOptions]::CultureInvariant,$timeout)\n    function ReadString {\n        Skip\n        $m=$quoted.Match($Text,$state.pos)\n        if (-not $m.Success) { Reject 'STRING' }\n        $state.pos += $m.Length\n        $s=$m.Value.Substring(1,$m.Length-2)\n        $out=[System.Text.StringBuilder]::new()\n        for ($i=0;$i -lt $s.Length;$i++) {\n            $ch=$s[$i]\n            if ($ch -eq [char]92) {\n                $i++\n                switch -CaseSensitive ([string]$s[$i]) {\n                    'u' { $ch=[char][Convert]::ToInt32($s.Substring($i+1,4),16); $i+=4 }\n                    'b' { $ch=[char]8 }\n                    'f' { $ch=[char]12 }\n                    'n' { $ch=[char]10 }\n                    'r' { $ch=[char]13 }\n                    't' { $ch=[char]9 }\n                    default { $ch=$s[$i] }\n                }\n            }\n            [void]$out.Append($ch)\n        }\n        $decoded=$out.ToString()\n        for ($j=0;$j -lt $decoded.Length;$j++) {\n            if ([char]::IsHighSurrogate($decoded[$j])) {\n                if ($j+1 -ge $decoded.Length -or -not [char]::IsLowSurrogate($decoded[$j+1])) { Reject 'UNICODE' }\n                $j++\n            } elseif ([char]::IsLowSurrogate($decoded[$j])) { Reject 'UNICODE' }\n        }\n        return $decoded\n    }\n    function ReadValue([int]$depth,[string]$path) {\n        if ($depth -gt 32) { Reject 'DEPTH' }\n        $state.nodes++\n        if ($state.nodes -gt 8192) { Reject 'NODES' }\n        Skip\n        $ch=Peek\n        if ($ch -ceq '{') {\n            Take '{'\n            $keys=[System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)\n            Skip\n            if ((Peek) -ceq '}') { Take '}'; return }\n            while ($true) {\n                $key=ReadString\n                if ($key -cnotmatch '\\A[A-Za-z_][A-Za-z0-9_]{0,127}\\z') {\n                    if (-not ($AllowAnnotations -and $path -ceq '/result/annotations' -and $key -cin @('workers/message','workers/tag','workers/triggered_by'))) { Reject 'KEY_PROFILE' }\n                }\n                if (-not $keys.Add($key)) { Reject 'DUPLICATE_KEY' }\n                Take ':'\n                ReadValue ($depth+1) ($path+'/'+$key)\n                Skip\n                if ((Peek) -ceq '}') { Take '}'; return }\n                Take ','\n            }\n        }\n        if ($ch -ceq '[') {\n            Take '['\n            Skip\n            if ((Peek) -ceq ']') { Take ']'; return }\n            while ($true) {\n                ReadValue ($depth+1) ($path+'/[]')\n                Skip\n                if ((Peek) -ceq ']') { Take ']'; return }\n                Take ','\n            }\n        }\n        if ($ch -ceq '\"') { $null=ReadString; return }\n        foreach ($literal in @('true','false','null')) {\n            if ($Text.Length-$state.pos -ge $literal.Length -and [string]::CompareOrdinal($Text,$state.pos,$literal,0,$literal.Length) -eq 0) {\n                $state.pos += $literal.Length\n                return\n            }\n        }\n        $m=$number.Match($Text,$state.pos)\n        if (-not $m.Success) { Reject 'SYNTAX' }\n        $n=$m.Value\n        $state.pos += $m.Length\n        # Conservative numeric profile: no exponent; 15 digits for decimals.\n        if ($n -cmatch '[eE]' -or ($n.Contains('.') -and ($n -replace '[^0-9]','').Length -gt 15) -or ($n -replace '[^0-9]','').Length -gt 16) { Reject 'NUMBER_PROFILE' }\n        $v=[decimal]0\n        if (-not [decimal]::TryParse($n,[Globalization.NumberStyles]::AllowLeadingSign -bor [Globalization.NumberStyles]::AllowDecimalPoint,[Globalization.CultureInfo]::InvariantCulture,[ref]$v) -or [Math]::Abs($v) -gt [decimal]9007199254740991) { Reject 'NUMBER_PROFILE' }\n    }\n    try {\n        $utf8=[System.Text.UTF8Encoding]::new($false,$true)\n        if ($Text.Length -gt 65536 -or $utf8.GetByteCount($Text) -gt 65536) { Reject 'SIZE' }\n        Skip\n        if ((Peek) -cne '{' -and (Peek) -cne '[') { Reject 'ROOT' }\n        ReadValue 1 ''\n        Skip\n        if ($state.pos -ne $Text.Length) { Reject 'TRAILING' }\n        return [pscustomobject]@{status='PASS_PROFILE_ONLY'}\n    } catch [System.FormatException] {\n        return [pscustomobject]@{status='HOLD';reason=$_.Exception.Message}\n    } catch {\n        return [pscustomobject]@{status='ERROR'}\n    }\n}\n\nfunction New-OfflineReadPlan($Account,$Route,$Page=0){\n    if($Account -isnot [string] -or $Account -cnotmatch '\\A[a-fA-F0-9]{32}\\z'){throw 'ACCOUNT_PROFILE'}\n    if($Route -isnot [string] -or $Page -isnot [int]){throw 'ROUTE_PROFILE'}\n    $base='https://service.invalid/client/v4/accounts/'+$Account.ToLowerInvariant()\n    $worker='sample-worker'\n    $old='00000000-0000-4000-8000-000000000000'\n    $legacy=$base+'/workers/scripts/'+$worker\n    $role='read'\n    if($Route -cne 'namespaces' -and $Page -ne 0){throw 'PAGE_PROFILE'}\n    switch -CaseSensitive ($Route){\n        'deployments' {$url=$legacy+'/deployments'}\n        'latest' {$url=$legacy+'/versions?per_page=1'}\n        'subdomain' {$url=$legacy+'/subdomain'}\n        'schedules' {$url=$legacy+'/schedules'}\n        'domains' {$url=$base+'/workers/domains?service='+$worker}\n        'namespaces' {\n            if($Page -lt 1 -or $Page -gt 10){throw 'PAGE_PROFILE'}\n            $url=$base+'/workers/durable_objects/namespaces?per_page=50&page='+$Page.ToString([Globalization.CultureInfo]::InvariantCulture)\n        }\n        'settings' {$url=$legacy+'/settings'}\n        'script_settings' {$url=$legacy+'/script-settings'}\n        'token_verify' {$url=$base+'/tokens/verify';$role='editor_verify_only'}\n        'old_version' {$url=$base+'/workers/workers/'+$worker+'/versions/'+$old+'?include=modules';$role='read_permission_review'}\n        default {throw 'ROUTE_PROFILE'}\n    }\n    # Fixed argument plan only. No execution or secret parameter exists.\n    $argsText='--disable --silent --show-error --http1.1 --request GET --noproxy \"*\" --proto =https --tlsv1.2 --max-time 20 --connect-timeout 5 --max-filesize 65536 --include --output - --header @- '+$url\n    return [pscustomobject]@{status='PLAN_ONLY';method='GET';url=$url;role=$role;arguments=$argsText;bodyCap=65536;stdoutCap=81920;stderrCap=8192;production='BLOCKED'}\n}\nfunction Convert-OfflineCapturedResponse([byte[]]$Capture,[int]$ExitCode,[long]$ErrorBytes,$Route){\n    if($Route -isnot [string] -or $Route -cnotin @('deployments','latest','subdomain','schedules','domains','namespaces','settings','script_settings','token_verify','old_version')){return [pscustomobject]@{status='HOLD';reason='ROUTE_PROFILE'}}\n    # Keep strict RV15 framing profile; no normalization before header checks.\n    if($ExitCode -ne 0 -or $ErrorBytes -ne 0){return [pscustomobject]@{status='HOLD';reason='PROCESS_RESULT'}}\n    if($null -eq $Capture -or $Capture.Length -gt 81920){return [pscustomobject]@{status='HOLD';reason='CAPTURE_SIZE'}}\n    $end=-1\n    for($i=0;$i -lt [Math]::Min(16381,$Capture.Length-3);$i++){\n        if($Capture[$i] -eq 13 -and $Capture[$i+1] -eq 10 -and $Capture[$i+2] -eq 13 -and $Capture[$i+3] -eq 10){$end=$i;break}\n    }\n    if($end -lt 0){return [pscustomobject]@{status='HOLD';reason='HEADER_BOUNDARY'}}\n    for($i=0;$i -lt $end;$i++){if($Capture[$i] -gt 126 -or ($Capture[$i] -lt 32 -and $Capture[$i] -notin @(9,10,13))){return [pscustomobject]@{status='HOLD';reason='HEADER_CHAR'}}}\n    $crlf=[string][char]13+[char]10\n    $lines=[Text.Encoding]::ASCII.GetString($Capture,0,$end).Split([string[]]@($crlf),[StringSplitOptions]::None)\n    if($lines[0] -cnotmatch '\\AHTTP/1\\.[01] 200(?: [ -~]*)?\\z'){return [pscustomobject]@{status='HOLD';reason='HTTP_STATUS'}}\n    $map=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)\n    for($i=1;$i -lt $lines.Length;$i++){\n        if($lines[$i] -cnotmatch '\\A([!#$%&*+.^_a-zA-Z0-9|~-]+):[ \\t]*([ -~\\t]*)\\z'){return [pscustomobject]@{status='HOLD';reason='HEADER_SYNTAX'}}\n        $name=$Matches[1];$value=$Matches[2].Trim()\n        if($map.ContainsKey($name)){return [pscustomobject]@{status='HOLD';reason='DUPLICATE_HEADER'}}\n        $map.Add($name,$value)\n    }\n    if($map.ContainsKey('Transfer-Encoding') -or $map.ContainsKey('Content-Encoding')){return [pscustomobject]@{status='HOLD';reason='ENCODING'}}\n    if(-not $map.ContainsKey('Content-Type') -or $map['Content-Type'] -notmatch '\\Aapplication/json(?:[ \\t]*;[ \\t]*charset=utf-8)?\\z'){return [pscustomobject]@{status='HOLD';reason='MEDIA'}}\n    if(-not $map.ContainsKey('Content-Length') -or $map['Content-Length'] -cnotmatch '\\A[0-9]{1,5}\\z'){return [pscustomobject]@{status='HOLD';reason='LENGTH'}}\n    $n=[int]$map['Content-Length'];$offset=$end+4\n    if($n -lt 1 -or $n -gt 65536 -or $Capture.Length-$offset -ne $n){return [pscustomobject]@{status='HOLD';reason='SIZE'}}\n    if($n -ge 3 -and $Capture[$offset] -eq 239 -and $Capture[$offset+1] -eq 187 -and $Capture[$offset+2] -eq 191){return [pscustomobject]@{status='HOLD';reason='BOM'}}\n    try{$body=[Text.UTF8Encoding]::new($false,$true).GetString($Capture,$offset,$n)}catch{return [pscustomobject]@{status='HOLD';reason='UTF8'}}\n    $profile=Test-StrictJsonText $body ($Route -cin @('old_version','settings'))\n    if($profile.status -ceq 'ERROR'){return [pscustomobject]@{status='ERROR';reason='RAW_PROFILE_ERROR'}}\n    if($profile.status -cne 'PASS_PROFILE_ONLY'){return [pscustomobject]@{status='HOLD';reason='RAW_PROFILE'}}\n    try{$parsed=ConvertFrom-Json -InputObject $body}catch{return [pscustomobject]@{status='ERROR';reason='JSON_CONVERSION'}}\n    if(-not $body.TrimStart([char[]]@(32,9,10,13)).StartsWith('{',[StringComparison]::Ordinal) -or $parsed -isnot [pscustomobject]){return [pscustomobject]@{status='HOLD';reason='ROOT'}}\n    foreach($name in @('success','errors','messages','result')){if($parsed.PSObject.Properties.Name -cnotcontains $name){return [pscustomobject]@{status='HOLD';reason='ENVELOPE_CASE'}}}\n    if($parsed.success -isnot [bool] -or -not $parsed.success -or $parsed.errors -isnot [array] -or $parsed.errors.Length -ne 0 -or $parsed.messages -isnot [array] -or $parsed.messages.Length -ne 0 -or $parsed.PSObject.Properties.Name -cnotcontains 'result' -or $null -eq $parsed.result){return [pscustomobject]@{status='HOLD';reason='ENVELOPE'}}\n    return [pscustomobject]@{status='PASS_ENVELOPE_ONLY';value=$parsed}\n}\n\nfunction Read-BoundedPipes($Process,[Diagnostics.Stopwatch]$Clock,[int]$Deadline,[int]$OutCap,[int]$ErrCap){\n    $streams=@($Process.StandardOutput.BaseStream,$Process.StandardError.BaseStream)\n    $caps=@($OutCap,$ErrCap)\n    $buffers=New-Object 'object[]' 2\n    $buffers[0]=[byte[]]::new(4096);$buffers[1]=[byte[]]::new(4096)\n    $stores=New-Object 'object[]' 2\n    $stores[0]=[IO.MemoryStream]::new();$stores[1]=[IO.MemoryStream]::new()\n    $tasks=@($null,$null);$done=@($false,$false)\n    try{\n        for($i=0;$i -lt 2;$i++){$tasks[$i]=$streams[$i].ReadAsync($buffers[$i],0,[Math]::Min(4096,$caps[$i]+1))}\n        while(-not ($done[0] -and $done[1])){\n            if($Clock.ElapsedMilliseconds -ge $Deadline){return [pscustomobject]@{status='HOLD_PIPE_DEADLINE'}}\n            for($i=0;$i -lt 2;$i++){\n                if($done[$i] -or -not $tasks[$i].IsCompleted){continue}\n                $n=$tasks[$i].GetAwaiter().GetResult()\n                if($n -eq 0){$done[$i]=$true;continue}\n                if($stores[$i].Length+$n -gt $caps[$i]){\n                    $reason='HOLD_STDOUT_CAP';if($i -eq 1){$reason='HOLD_STDERR_CAP'}\n                    return [pscustomobject]@{status=$reason}\n                }\n                $stores[$i].Write($buffers[$i],0,$n)\n                $remaining=[int]($caps[$i]+1-$stores[$i].Length)\n                $tasks[$i]=$streams[$i].ReadAsync($buffers[$i],0,[Math]::Min(4096,$remaining))\n            }\n            if(-not ($done[0] -and $done[1])){Start-Sleep -Milliseconds 5}\n        }\n        $left=[int]($Deadline-$Clock.ElapsedMilliseconds)\n        if($left -le 0 -or -not $Process.WaitForExit($left)){return [pscustomobject]@{status='HOLD_PIPE_DEADLINE'}}\n        return [pscustomobject]@{status='CAPTURED';data=$stores[0].ToArray();errorBytes=$stores[1].Length;exitCode=$Process.ExitCode}\n    }finally{foreach($store in $stores){$store.Dispose()}}\n}\n\n\n\n# RV20-A: pure pre-launch policy candidate. No process start, file read or network.\n# The observed values below are inputs, NOT trustworthy measurements.\n# The pin must be independently established before any future execution.\nfunction Test-Rv20ExecutableObservation($ExpectedHash,$ObservedHash,$VersionLine,$ObservedPath,$ExpectedPath) {\n    foreach($v in @($ExpectedHash,$ObservedHash,$VersionLine,$ObservedPath,$ExpectedPath)){\n        if($v -isnot [string]){return 'HOLD_TYPE'}\n    }\n    if($ExpectedHash -cnotmatch '\\A[0-9a-f]{64}\\z' -or $ObservedHash -cnotmatch '\\A[0-9a-f]{64}\\z'){return 'HOLD_HASH_PROFILE'}\n    if($ExpectedHash -cne $ObservedHash){return 'HOLD_HASH_MISMATCH'}\n    if($ExpectedPath -cnotmatch '\\A[A-Za-z]:\\\\Windows\\\\System32\\\\curl\\.exe\\z' -or $ObservedPath -cne $ExpectedPath){return 'HOLD_PATH'}\n    # Exact previously tested version only, not a general minimum-version policy.\n    if($VersionLine -cnotmatch '\\Acurl 8\\.21\\.0 \\([A-Za-z0-9_.-]+\\) libcurl/8\\.21\\.0(?: [A-Za-z0-9./_+-]+)* Schannel(?: [A-Za-z0-9./_+-]+)*\\z'){return 'HOLD_VERSION'}\n    return 'PASS_OBSERVATION_ONLY'\n}\nfunction Test-Rv20ReadPlan($Account,$Route,$Page,$Claim) {\n    try{$expected=New-OfflineReadPlan $Account $Route $Page}catch{return 'HOLD_ROUTE'}\n    if($Claim -isnot [pscustomobject]){return 'HOLD_PLAN_TYPE'}\n    $names=@('status','method','url','role','arguments','bodyCap','stdoutCap','stderrCap','production')\n    if(@($Claim.PSObject.Properties).Count -ne $names.Count){return 'HOLD_PLAN_FIELDS'}\n    foreach($n in $names){\n        if($Claim.PSObject.Properties.Name -cnotcontains $n){return 'HOLD_PLAN_FIELDS'}\n        if($Claim.PSObject.Properties[$n].MemberType -ne [System.Management.Automation.PSMemberTypes]::NoteProperty){return 'HOLD_PLAN_MEMBER'}\n        $v=$Claim.PSObject.Properties[$n].Value\n        $e=$expected.PSObject.Properties[$n].Value\n        if($null -eq $v -or $v.GetType() -ne $e.GetType() -or $v -cne $e){return 'HOLD_PLAN_MISMATCH'}\n    }\n    return 'PASS_PLAN_COMPARISON_ONLY'\n}\n# No caller-supplied arguments or credentials are ever returned.\n# These checks are NOT execution authorization.\n# Native path, signature, file identity/TOCTOU, architecture, version output,\n# independently trusted pin, environment, TLS, stdin and pipe integration remain unverified.\n# Source-level synthetic test function: not called automatically.\nfunction Invoke-Rv20OfflineGateFixture {\n    $account='00000000000000000000000000000000'\n    $hash='a'*64\n    $path='C:\\Windows\\System32\\curl.exe'\n    $version='curl 8.21.0 (Windows) libcurl/8.21.0 Schannel'\n    $cases=@(\n        @{id='match';h=$hash;o=$hash;v=$version;p=$path;want='PASS_OBSERVATION_ONLY'},\n        @{id='hash_mismatch';h=$hash;o=('b'*64);v=$version;p=$path;want='HOLD_HASH_MISMATCH'},\n        @{id='hash_bad';h='x';o=$hash;v=$version;p=$path;want='HOLD_HASH_PROFILE'},\n        @{id='path_other';h=$hash;o=$hash;v=$version;p='C:\\Temp\\curl.exe';want='HOLD_PATH'},\n        @{id='version_other';h=$hash;o=$hash;v='curl 8.20.0 (Windows) libcurl/8.20.0 Schannel';p=$path;want='HOLD_VERSION'},\n        @{id='backend_other';h=$hash;o=$hash;v='curl 8.21.0 (Windows) libcurl/8.21.0 OpenSSL/3.0';p=$path;want='HOLD_VERSION'}\n    )\n    $passed=0\n    foreach($c in $cases){\n        $r=Test-Rv20ExecutableObservation $c.h $c.o $c.v $c.p $path\n        if($r -cne $c.want){throw ('FIXTURE_FAILED_'+$c.id)}\n        $passed++\n    }\n    foreach($n in @('status','method','url','role','arguments','bodyCap','stdoutCap','stderrCap','production')){\n        $p=New-OfflineReadPlan $account 'settings' 0\n        if((Test-Rv20ReadPlan $account 'settings' 0 $p) -cne 'PASS_PLAN_COMPARISON_ONLY'){throw 'FIXTURE_VALID_PLAN'}\n        $p.PSObject.Properties[$n].Value=$null\n        if((Test-Rv20ReadPlan $account 'settings' 0 $p) -ceq 'PASS_PLAN_COMPARISON_ONLY'){throw ('FIXTURE_TAMPER_'+$n)}\n        $passed++\n    }\n    $p=New-OfflineReadPlan $account 'settings' 0\n    $p | Add-Member -NotePropertyName injected -NotePropertyValue 'x'\n    if((Test-Rv20ReadPlan $account 'settings' 0 $p) -ceq 'PASS_PLAN_COMPARISON_ONLY'){throw 'FIXTURE_EXTRA'}\n    $passed++\n    $p=New-OfflineReadPlan $account 'settings' 0\n    $p.PSObject.Properties.Remove('method')\n    $p | Add-Member -MemberType ScriptProperty -Name method -Value {throw 'GETTER_MUST_NOT_RUN'}\n    if((Test-Rv20ReadPlan $account 'settings' 0 $p) -cne 'HOLD_PLAN_MEMBER'){throw 'FIXTURE_MEMBER'}\n    $passed++\n    return [pscustomobject]@{status='FIXTURE_ONLY';passed=$passed;total=17;production='BLOCKED'}\n}\n# Deliberately no invocation. Not a production executable.\n\n# Isolated fixture only: fixed local TLS destination and synthetic credential.\nfunction New-FixtureStart([string]$argText) {\n    $si=[Diagnostics.ProcessStartInfo]::new()\n    $si.FileName=$curlPath;$si.Arguments=$argText;$si.WorkingDirectory=$Work\n    $si.UseShellExecute=$false;$si.CreateNoWindow=$true\n    $si.RedirectStandardInput=$true;$si.RedirectStandardOutput=$true;$si.RedirectStandardError=$true\n    $si.EnvironmentVariables.Clear()\n    $si.EnvironmentVariables['SYSTEMROOT']=$root\n    $si.EnvironmentVariables['WINDIR']=$root\n    $si.EnvironmentVariables['TEMP']=$Work\n    $si.EnvironmentVariables['TMP']=$Work\n    if($si.EnvironmentVariables.Count -ne 4){throw 'ENV_COUNT'}\n    return $si\n}\nfunction Close-FixtureProcess($p){\n    if($null -eq $p){return $true}\n    try{if(-not $p.HasExited){$p.Kill()};return $p.WaitForExit(1500)}\n    catch{return $false}finally{$p.Dispose()}\n}\nfunction Invoke-Fixture {\n    $o=[pscustomobject]@{status='ERROR';exitCode=-999;started=$false;childExited=$true;versionExited=$true;preamble=-1;envCount=0;imageChecked=$false;stdinSent=$false}\n    $vp=$null;$p=$null;$clock=[Diagnostics.Stopwatch]::StartNew()\n    try{\n        if($Case -cnotin @('valid','bad_json','untrusted','wrong_name','tampered','wrong_hash','oversize','stall','wrong_image')){throw 'CASE'}\n        if($Port -lt 1 -or $Port -gt 65535 -or $Work -match '[\"\\r\\n]' -or -not [IO.Path]::IsPathRooted($Work)){throw 'PATH'}\n        $account='00000000000000000000000000000000'\n        $plan=New-OfflineReadPlan $account 'settings' 0\n        if($Case -ceq 'tampered'){$plan.method='POST'}\n        if((Test-Rv20ReadPlan $account 'settings' 0 $plan) -cne 'PASS_PLAN_COMPARISON_ONLY'){$o.status='HOLD_PLAN';return $o}\n        if($Pin -cnotmatch '\\A[0-9a-f]{64}\\z'){throw 'PIN'}\n        if($Case -ceq 'wrong_hash'){$Pin='0'*64}\n        $hash=(Get-FileHash -LiteralPath $curlPath -Algorithm SHA256).Hash.ToLowerInvariant()\n        if($hash -cne $Pin){$o.status='HOLD_HASH';return $o}\n        $vp=[Diagnostics.Process]::Start((New-FixtureStart '--disable --version'))\n        $vp.StandardInput.Close()\n        $vc=Read-BoundedPipes $vp $clock 5000 81920 8192\n        if($vc.status -cne 'CAPTURED' -or $vc.exitCode -ne 0 -or $vc.errorBytes -ne 0){$o.status='HOLD_VERSION_CAPTURE';return $o}\n        $line=([Text.Encoding]::ASCII.GetString($vc.data) -split '\\r?\\n')[0]\n        $v=Test-Rv20ExecutableObservation $Pin $hash $line $curlPath $curlPath\n        if($v -cne 'PASS_OBSERVATION_ONLY'){$o.status=$v;return $o}\n        if((Get-FileHash -LiteralPath $curlPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $Pin){$o.status='HOLD_RECHECK';return $o}\n        $targetHost='service.invalid';if($Case -ceq 'wrong_name'){$targetHost='wrong.invalid'}\n        $portText=$Port.ToString([Globalization.CultureInfo]::InvariantCulture)\n        $mapping=$targetHost+':'+$portText+':127.0.0.1'\n        $uri='https://'+$targetHost+':'+$portText+'/v1/check'\n        $cert=[IO.Path]::Combine($Work,'test-cert.pem')\n        if(-not [IO.File]::Exists($cert)){throw 'CERT'}\n        $argText='--disable --silent --show-error --http1.1 --request GET --noproxy \"*\" --proto =https --tlsv1.2 --connect-timeout 3 --max-time 5 --max-filesize 65536 --include --output - --resolve '+$mapping+' --header @-'\n        if($Case -cne 'untrusted'){$argText+=' --cacert \"'+$cert+'\"'}\n        $argText+=' '+$uri\n        $si=New-FixtureStart $argText\n        $o.envCount=$si.EnvironmentVariables.Count\n        if($argText.Contains('SYNTHETIC_ONLY_123')){throw 'ARGV'}\n        $saved=[Console]::InputEncoding\n        try{[Console]::InputEncoding=[Text.UTF8Encoding]::new($false,$true);$p=[Diagnostics.Process]::Start($si);$o.started=$true}\n        finally{[Console]::InputEncoding=$saved}\n        $o.preamble=$p.StandardInput.Encoding.GetPreamble().Length\n        if($o.preamble -ne 0 -or $p.StandardInput.Encoding.CodePage -ne 65001){$o.status='HOLD_ENCODING';return $o}\n        # Observe launched image path before releasing the synthetic header.\n        $expectedImage=$curlPath\n        if($Case -ceq 'wrong_image'){$expectedImage=[IO.Path]::Combine($root,'System32','not-curl.exe')}\n        $image=$p.MainModule.FileName\n        if(-not [string]::Equals($image,$expectedImage,[StringComparison]::OrdinalIgnoreCase)){\n            $o.status='HOLD_IMAGE_PATH';return $o\n        }\n        if((Get-FileHash -LiteralPath $image -Algorithm SHA256).Hash.ToLowerInvariant() -cne $Pin){\n            $o.status='HOLD_IMAGE_HASH';return $o\n        }\n        $o.imageChecked=$true\n        $p.StandardInput.WriteLine('Authorization: Bearer SYNTHETIC_ONLY_123')\n        $o.stdinSent=$true\n        $p.StandardInput.Close()\n        $deadline=10000\n        if($Case -ceq 'stall'){$deadline=[Math]::Min(10000,[int]$clock.ElapsedMilliseconds+1800)}\n        $cap=Read-BoundedPipes $p $clock $deadline 81920 8192\n        if($cap.status -cne 'CAPTURED'){$o.status=$cap.status;return $o}\n        $o.exitCode=$cap.exitCode\n        $r=Convert-OfflineCapturedResponse $cap.data $cap.exitCode $cap.errorBytes 'settings'\n        $o.status=$r.status\n        if($r.status -cne 'PASS_ENVELOPE_ONLY'){$o.status+=':'+$r.reason}\n        return $o\n    }catch{$o.status='ERROR_'+$_.Exception.GetType().Name;return $o}\n    finally{$o.childExited=Close-FixtureProcess $p;$o.versionExited=Close-FixtureProcess $vp}\n}\n$root=[Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)\n$curlPath=[IO.Path]::Combine($root,'System32','curl.exe')\n$g=Invoke-Rv20OfflineGateFixture\nif($g.passed -ne 17 -or $g.total -ne 17){throw 'OFFLINE_GATE_FIXTURE'}\nWrite-Output 'RV20_GATE 17/17'\n$o=Invoke-Fixture\nWrite-Output ('RV20_OUTCOME '+(ConvertTo-Json -InputObject $o -Compress))\n"
+          import ctypes as c
+          from ctypes import wintypes as w
+          import re
+          from contextlib import contextmanager
+          k=c.WinDLL("kernel32",use_last_error=True)
+          def api(name,restype,*args):
+              f=getattr(k,name); f.restype=restype; f.argtypes=args
+              return f
+          current=api("GetCurrentProcess",w.HANDLE)
+          wow=api("IsWow64Process2",w.BOOL,w.HANDLE,c.POINTER(w.USHORT),c.POINTER(w.USHORT))
+          sysdir=api("GetSystemDirectoryW",w.UINT,w.LPWSTR,w.UINT)
+          open_file=api("CreateFileW",w.HANDLE,w.LPCWSTR,w.DWORD,w.DWORD,w.LPVOID,w.DWORD,w.DWORD,w.HANDLE)
+          close=api("CloseHandle",w.BOOL,w.HANDLE)
+          final_path=api("GetFinalPathNameByHandleW",w.DWORD,w.HANDLE,w.LPWSTR,w.DWORD,w.DWORD)
+          file_info=api("GetFileInformationByHandleEx",w.BOOL,w.HANDLE,c.c_int,w.LPVOID,w.DWORD)
+          read_file=api("ReadFile",w.BOOL,w.HANDLE,w.LPVOID,w.DWORD,c.POINTER(w.DWORD),w.LPVOID)
+          seek=api("SetFilePointerEx",w.BOOL,w.HANDLE,c.c_longlong,c.POINTER(c.c_longlong),w.DWORD)
+          INVALID=c.c_void_p(-1).value
+          READ=0x80000000
+          WRITE=0x40000000
+          DELETE=0x00010000
+          SHARE_READ=1
+          OPEN_EXISTING=3
+          FILE_ATTRIBUTE_NORMAL=0x80
+          FILE_ATTRIBUTE_REPARSE_POINT=0x400
+          MAX_BYTES=16*1024*1024
+          
+          class FileId(c.Structure):
+              _fields_=[("volume",c.c_ulonglong),("id",c.c_ubyte*16)]
+          class Tag(c.Structure):
+              _fields_=[("attrs",w.DWORD),("tag",w.DWORD)]
+          
+          def checked(result):
+              if not result: raise c.WinError(c.get_last_error())
+          def acquire(path,access=READ,share=SHARE_READ):
+              h=open_file(str(path),access,share,None,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,None)
+              if h==INVALID: raise c.WinError(c.get_last_error())
+              return h
+          def identity(h):
+              i=FileId(); tag=Tag()
+              checked(file_info(h,18,c.byref(i),c.sizeof(i)))  # FileIdInfo
+              checked(file_info(h,9,c.byref(tag),c.sizeof(tag)))  # FileAttributeTagInfo
+              b=c.create_unicode_buffer(32768)
+              n=final_path(h,b,len(b),0)
+              if not n or n>=len(b): raise OSError("FINAL_PATH")
+              return (i.volume,bytes(i.id),b.value,tag.attrs)
+          def digest(h):
+              checked(seek(h,0,None,0))
+              sha=hashlib.sha256(); total=0
+              buf=c.create_string_buffer(65536); n=w.DWORD()
+              while True:
+                  checked(read_file(h,buf,len(buf),c.byref(n),None))
+                  if not n.value: break
+                  total+=n.value
+                  if total>MAX_BYTES: raise ValueError("HASH_CAP")
+                  sha.update(buf.raw[:n.value])
+              return sha.hexdigest()
+          def native_x64():
+              process=w.USHORT(); machine=w.USHORT()
+              checked(wow(current(),c.byref(process),c.byref(machine)))
+              return c.sizeof(c.c_void_p)==8 and process.value==0 and machine.value==0x8664
+          def same_file(a,b):
+              return a[:2]==b[:2]
+          def pin_match(expected,observed):
+              return (type(expected) is str and type(observed) is str and
+                      re.fullmatch("[0-9a-f]{64}",expected) is not None and expected==observed)
+          def denied(path,access):
+              try: h=acquire(path,access,7)
+              except OSError as e: return getattr(e,"winerror",None)==32
+              close(h)
+              return False
+          
+          def stage_report(label,raw):
+              if type(raw) is not bytes: raw=b""
+              markers=[b"STAGE_ENTER",b"STAGE_MODULE",b"STAGE_SIGNATURE",b"STAGE_HASH"]
+              seen=[x.decode("ascii") for x in raw.splitlines() if x in markers]
+              print("SIGNATURE_STAGES "+label+" "+",".join(seen)+" stdoutBytes="+str(len(raw)),flush=True)
+              return seen
+          
+          def run_ps(exe,script,args,env,cwd):
+              # Fixed built-in cmdlet, no script-policy or trust-policy changes.
+              # Target is data in the child environment, never interpolated in command text.
+              if len(args)!=1 or not isinstance(args[0],pathlib.Path): raise ValueError("TARGET")
+              target=args[0]
+              if target not in (curl,cwd/"renamed.exe",cwd/"unsigned.exe"): raise ValueError("TARGET_SCOPE")
+              label="system" if target==curl else ("unsigned" if target.name=="unsigned.exe" else "non_pe")
+              local=dict(env)
+              local["PSModulePath"]=str(exe.parent/"Modules")
+              local["RV20_FIXTURE_TARGET"]=str(target)
+              local["PSModuleAnalysisCachePath"]=str(cwd/"ModuleAnalysisCache")
+              cmd=r"""$ErrorActionPreference='Stop'
+          [Console]::WriteLine('STAGE_ENTER')
+          $PSModuleAutoLoadingPreference='None'
+          $manifest=[IO.Path]::Combine($PSHOME,'Modules','Microsoft.PowerShell.Security','Microsoft.PowerShell.Security.psd1')
+          Import-Module -Name $manifest -ErrorAction Stop
+          [Console]::WriteLine('STAGE_MODULE')
+          $s=Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $env:RV20_FIXTURE_TARGET
+          [Console]::WriteLine('STAGE_SIGNATURE')
+          $h=''
+          if($null -ne $s.SignerCertificate){
+              $sha=[Security.Cryptography.SHA256]::Create()
+              try{$h=([BitConverter]::ToString($sha.ComputeHash($s.SignerCertificate.RawData))).Replace('-','').ToLowerInvariant()}
+              finally{$sha.Dispose()}
+          }
+          [Console]::WriteLine('STAGE_HASH')
+          [Console]::WriteLine('SIGNATURE_RESULT|'+[string]$s.Status+'|'+$h)
+          """
+              try:
+                  p=subprocess.run([str(exe),"-NoProfile","-NonInteractive","-Command",cmd],
+                                   env=local,cwd=cwd,stdin=subprocess.DEVNULL,capture_output=True,timeout=20)
+              except subprocess.TimeoutExpired as e:
+                  stage_report(label,e.stdout)
+                  raise
+              stages=stage_report(label,p.stdout)
+              print("SIGNATURE_PROCESS "+label+" exit="+str(p.returncode)+" stderrBytes="+str(len(p.stderr)),flush=True)
+              if p.returncode or p.stderr or len(p.stdout)>8192: raise RuntimeError("PS_PROBE_FAILED")
+              if stages!=["STAGE_ENTER","STAGE_MODULE","STAGE_SIGNATURE","STAGE_HASH"]: raise RuntimeError("STAGE_PROFILE")
+              results=[x for x in p.stdout.decode("ascii").splitlines() if x.startswith("SIGNATURE_RESULT|")]
+              if len(results)!=1: raise RuntimeError("SIGNATURE_RESULT")
+              m=re.fullmatch(r"SIGNATURE_RESULT\|(Valid|UnknownError|NotSigned|HashMismatch|NotTrusted|NotSupportedFileFormat|Incompatible)\|([0-9a-f]{64}|)",results[0])
+              if m is None: raise RuntimeError("SIGNATURE_PROFILE")
+              status,cert=m.groups()
+              print("SIGNATURE_STATUS "+label+" status="+status+" certPresent="+str(bool(cert)),flush=True)
+              return {"valid":status=="Valid","certHash":cert,"status":status}
+          
+          
+          if not native_x64(): raise SystemExit("HOLD_NATIVE_ARCH")
+          buf=c.create_unicode_buffer(32768)
+          size=sysdir(buf,len(buf))
+          if not size or size>=len(buf): raise SystemExit("HOLD_SYSTEM_DIRECTORY")
+          system=pathlib.Path(buf.value)
+          root=system.parent
+          if system.name.casefold()!="system32" or not system.is_absolute(): raise SystemExit("HOLD_SYSTEM_DIRECTORY")
+          curl=system/"curl.exe"
+          
+          powershell=root/"System32"/"WindowsPowerShell"/"v1.0"/"powershell.exe"
+          openssl=shutil.which("openssl.exe")
+          if not curl.is_file() or not powershell.is_file() or not openssl:
+              raise SystemExit("TOOLS_MISSING")
+          @contextmanager
+          def held_executable():
+              h=acquire(curl)
+              try:
+                  i=identity(h)
+                  if i[2].casefold()!=("\\\\?\\"+str(curl)).casefold() or i[3]&FILE_ATTRIBUTE_REPARSE_POINT:
+                      raise RuntimeError("HOLD_FINAL_PATH")
+                  yield h,i,digest(h)
+              finally:
+                  if not close(h): raise RuntimeError("HOLD_CLOSE")
+          
+          def recheck(h,i,pin):
+              if identity(h)!=i or digest(h)!=pin: return False
+              other=acquire(curl)
+              try: return identity(other)==i and digest(other)==pin
+              finally: close(other)
+          
+          def signature_environment(work):
+              env={"SystemRoot":str(root),"WINDIR":str(root),"TEMP":str(work),"TMP":str(work)}
+              for name in ("USERPROFILE","APPDATA","LOCALAPPDATA","PROGRAMDATA","ALLUSERSPROFILE",
+                           "PROGRAMFILES","PROGRAMFILES(X86)","PROGRAMW6432","COMMONPROGRAMFILES",
+                           "COMMONPROGRAMFILES(X86)","COMMONPROGRAMW6432","PUBLIC","HOMEDRIVE","HOMEPATH",
+                           "USERNAME","USERDOMAIN","COMPUTERNAME","OS","PROCESSOR_ARCHITECTURE","PATHEXT"):
+                  value=os.environ.get(name)
+                  if value: env[name]=value
+              env["COMSPEC"]=str(system/"cmd.exe")
+              env["PATH"]=os.pathsep.join((str(system),str(root),str(powershell.parent)))
+              return env
+          
+          fake=b"Authorization: Bearer SYNTHETIC_ONLY_123"
+          good=b'{"success":true,"errors":[],"messages":[],"result":{}}'
+          def serve(listener, ctx, case, obs, stop):
+              try:
+                  listener.settimeout(.2)
+                  while not stop.is_set():
+                      try:
+                          conn,peer=listener.accept()
+                          break
+                      except socket.timeout:
+                          continue
+                  else:
+                      return
+                  obs["accepted"]=peer[0]=="127.0.0.1"
+                  with conn:
+                      conn.settimeout(6)
+                      with ctx.wrap_socket(conn,server_side=True) as stream:
+                          obs["tls"]=True
+                          data=b""
+                          while b"\r\n\r\n" not in data and len(data)<8192:
+                              chunk=stream.recv(min(1024,8192-len(data)))
+                              if not chunk: break
+                              data+=chunk
+                          obs["request"]=bool(data)
+                          lines=data.split(b"\r\n")
+                          obs["auth"]=sum(x==fake for x in lines)
+                          obs["scope"]=(data.endswith(b"\r\n\r\n") and lines[0]==b"GET /v1/check HTTP/1.1" and
+                              sum(x.lower().startswith(b"authorization:") for x in lines)==1 and
+                              not any(x.lower().startswith((b"cookie:",b"proxy-authorization:")) for x in lines))
+                          if not obs["scope"] or obs["auth"]!=1: return
+                          if case=="stall":
+                              stop.wait(5)
+                              return
+                          body=good
+                          if case=="bad_json": body=b'{"success":true,"success":false,"errors":[],"messages":[],"result":{}}'
+                          if case=="oversize": body=good+b" "*(65537-len(good))
+                          head=b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "+str(len(body)).encode()+b"\r\nConnection: close\r\n\r\n"
+                          stream.sendall(head+body)
+              except (OSError,ssl.SSLError):
+                  obs["io_error"]=True
+          with held_executable() as (held,original,pin), tempfile.TemporaryDirectory(prefix="rv20d1-fixture-") as tmp:
+              work=pathlib.Path(tmp)
+              sig=run_ps(powershell,None,[curl],signature_environment(work),work)
+              certpin=sig.get("certHash")
+              if sig.get("valid") is not True or not pin_match(certpin,certpin) or not recheck(held,original,pin):
+                  raise SystemExit("HOLD_SIGNATURE")
+              print("D1_SIGNATURE_GATE localObservation=True independentPin=False",flush=True)
+              cert,key=work/"test-cert.pem",work/"test-key.pem"
+              script=work/"fixture.ps1"
+              script.write_text(PS_SOURCE,encoding="utf-8-sig")
+              gen=subprocess.run([openssl,"req","-x509","-newkey","rsa:2048","-sha256","-nodes",
+                  "-days","1","-subj","/CN=service.invalid","-addext","subjectAltName=DNS:service.invalid",
+                  "-addext","basicConstraints=critical,CA:TRUE","-addext","keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign",
+                  "-addext","extendedKeyUsage=serverAuth","-keyout",str(key),"-out",str(cert)],
+                  cwd=work,capture_output=True,timeout=20)
+              if gen.returncode or not cert.is_file() or not key.is_file(): raise SystemExit("TLS_SETUP_FAILED")
+              ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+              ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+              ctx.load_cert_chain(str(cert),str(key))
+              cases=["valid","bad_json","untrusted","wrong_name","tampered","wrong_hash","oversize","stall","wrong_image","wrong_cert"]
+              passed=0
+              for case in cases:
+                  if not recheck(held,original,pin): raise SystemExit("HOLD_PRECASE_IDENTITY")
+                  obs=dict(accepted=False,tls=False,request=False,auth=0,scope=False,io_error=False)
+                  stop=threading.Event()
+                  with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as listener:
+                      listener.bind(("127.0.0.1",0));listener.listen(1)
+                      th=threading.Thread(target=serve,args=(listener,ctx,case,obs,stop),daemon=True);th.start()
+                      out={};gate=False
+                      try:
+                          env=dict(os.environ)
+                          for name in ("SSLKEYLOGFILE","CURL_CA_BUNDLE","SSL_CERT_FILE","HTTPS_PROXY","ALL_PROXY","CURL_HOME","SAMPLE_PRIVATE"):
+                              env[name]="SYNTHETIC_NOT_INHERITED"
+                          expected_cert="0"*64 if case=="wrong_cert" else certpin
+                          if not pin_match(expected_cert,certpin):
+                              out={"status":"HOLD_CERT_PIN","started":False,"stdinSent":False}
+                          else:
+                              run=subprocess.run([str(powershell),"-NoProfile","-NonInteractive","-File",str(script),
+                                  "-Case",case,"-Port",str(listener.getsockname()[1]),"-Pin",pin,"-Work",str(work)],
+                                  cwd=work,env=env,capture_output=True,timeout=18)
+                              lines=run.stdout.decode("utf-8",errors="replace").splitlines()
+                              results=[x for x in lines if x.startswith("RV20_OUTCOME ")]
+                              gate=lines.count("RV20_GATE 17/17")==1
+                              if run.returncode==0 and len(results)==1: out=json.loads(results[0][len("RV20_OUTCOME "):])
+                              else: print(f"RV20_CHILD_FAILURE {case} exit={run.returncode} outcomeLines={len(results)} stderrBytes={len(run.stderr)}",flush=True)
+                      except (subprocess.TimeoutExpired,ValueError,OSError):
+                          print("RV20_CHILD_ERROR "+case,flush=True)
+                      finally:
+                          stop.set();th.join(8);extra=bool(select.select([listener],[],[],0)[0])
+                  status=out.get("status","NO_RESULT")
+                  stable=recheck(held,original,pin)
+                  common=gate and stable and out.get("childExited") is True and out.get("versionExited") is True and not th.is_alive() and not extra
+                  if case=="wrong_cert":
+                      ok=stable and status=="HOLD_CERT_PIN" and out.get("started") is False and out.get("stdinSent") is False and not obs["accepted"] and not th.is_alive() and not extra
+                  elif case=="wrong_image":
+                      ok=common and status=="HOLD_IMAGE_PATH" and out.get("started") is True and out.get("stdinSent") is False and out.get("imageChecked") is False and not obs["request"] and obs["auth"]==0
+                  elif case in ("tampered","wrong_hash"):
+                      want="HOLD_PLAN" if case=="tampered" else "HOLD_HASH"
+                      ok=common and status==want and out.get("started") is False and not obs["accepted"]
+                  elif case in ("untrusted","wrong_name"):
+                      ok=common and status=="HOLD:PROCESS_RESULT" and out.get("exitCode")==60 and obs["accepted"] and not obs["request"] and obs["auth"]==0
+                  else:
+                      wants={"valid":"PASS_ENVELOPE_ONLY","bad_json":"HOLD:RAW_PROFILE","oversize":"HOLD:PROCESS_RESULT","stall":"HOLD_PIPE_DEADLINE"}
+                      ok=common and status==wants[case] and obs["accepted"] and obs["tls"] and obs["scope"] and obs["auth"]==1
+                  if case not in ("tampered","wrong_hash","wrong_image","wrong_cert"):
+                      ok=ok and out.get("started") is True and out.get("preamble")==0 and out.get("envCount")==4 and out.get("imageChecked") is True and out.get("stdinSent") is True
+                  if case in ("tampered","wrong_hash"):
+                      ok=ok and out.get("stdinSent") is False
+                  passed+=int(ok)
+                  print(("PASS_D1 " if ok else "FAIL_D1 ")+case+
+                      f" status={status} exit={out.get('exitCode')} gate={gate} accepted={obs['accepted']} tls={obs['tls']} request={obs['request']} authCount={obs['auth']} scope={obs['scope']} childExited={out.get('childExited')} versionExited={out.get('versionExited')} extra={extra} stable={stable} imageChecked={out.get('imageChecked')} stdinSent={out.get('stdinSent')}",flush=True)
+              print(f"D1_INTEGRATION passed={passed} total={len(cases)}",flush=True)
+              if passed!=len(cases): raise SystemExit("RV20_INTEGRATION_FAILED")
+          '@
+          try {
+              [IO.File]::WriteAllText($fixture,$source,[Text.UTF8Encoding]::new($false))
+              & python -I $fixture
+              if($LASTEXITCODE -ne 0){throw 'D1_INTEGRATION_FAILED'}
+          } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
