@@ -3155,3 +3155,198 @@ jobs:
           Write-Output ('PEER_RESULT status='+$r.status+' beforeExit='+$r.peerClosed+' afterExit='+$r.postExitClosed+' childExited='+$r.childExited)
           Write-Output ('PIPE_BOUNDARY passed='+$passed+' total=12')
           if($cases.Count -ne 11 -or $passed -ne 12){throw 'PIPE_BOUNDARY_FAILED'}
+      - name: Validate isolated TLS origin and child environment
+        if: ${{ !cancelled() }}
+        shell: python
+        run: |
+          """Isolated synthetic HTTPS and origin policy tests; no real credentials."""
+          import os
+          import pathlib
+          import shutil
+          import socket
+          import ssl
+          import subprocess
+          import sys
+          import tempfile
+          import threading
+          
+          # Exact synthetic origin and route: no normalization or caller-controlled options.
+          ALLOWED = "https://service.invalid/v1/check"
+          def origin_allowed(value):
+              return type(value) is str and value == ALLOWED
+          
+          origin_cases = [
+              ("exact", ALLOWED, True),
+              ("http", "http://service.invalid/v1/check", False),
+              ("other_host", "https://other.invalid/v1/check", False),
+              ("suffix", "https://service.invalid.other.invalid/v1/check", False),
+              ("userinfo", "https://service.invalid@other.invalid/v1/check", False),
+              ("userinfo_reverse", "https://other.invalid@service.invalid/v1/check", False),
+              ("port", "https://service.invalid:444/v1/check", False),
+              ("explicit_port", "https://service.invalid:443/v1/check", False),
+              ("query", ALLOWED + "?x=1", False),
+              ("fragment", ALLOWED + "#x", False),
+              ("other_path", "https://service.invalid/v1/write", False),
+              ("dot_path", "https://service.invalid/v1/../v1/check", False),
+              ("encoded_path", "https://service.invalid/v1/%63heck", False),
+              ("backslash", "https://service.invalid\\v1\\check", False),
+              ("trailing_space", ALLOWED + " ", False),
+              ("control", ALLOWED + "\r\n", False),
+              ("array", [ALLOWED], False),
+              ("null", None, False),
+          ]
+          origin_passed = 0
+          for label, value, expected in origin_cases:
+              ok = origin_allowed(value) is expected
+              origin_passed += int(ok)
+              print(("PASS_ORIGIN " if ok else "FAIL_ORIGIN ") + label, flush=True)
+          print(f"ORIGIN_BOUNDARY passed={origin_passed} total={len(origin_cases)}", flush=True)
+          if origin_passed != 18:
+              raise SystemExit("ORIGIN_FAILED")
+          
+          # New environment only; do not change parent process or OS settings.
+          def child_environment(source, workdir):
+              root = source.get("SystemRoot")
+              if not isinstance(root, str) or not pathlib.Path(root).is_absolute():
+                  raise ValueError("SYSTEM_ROOT")
+              return {"SystemRoot": root, "WINDIR": root, "TEMP": str(workdir), "TMP": str(workdir)}
+          
+          root = pathlib.Path(os.environ["SystemRoot"])
+          curl = root / "System32" / "curl.exe"
+          openssl = shutil.which("openssl.exe")
+          if not curl.is_file() or not openssl:
+              raise SystemExit("REQUIRED_RUNNER_TOOL_MISSING")
+          openssl = pathlib.Path(openssl).resolve()
+          if not openssl.is_file():
+              raise SystemExit("OPENSSL_PATH")
+          fake = b"Authorization: Bearer SYNTHETIC_ONLY_123"
+          def fixture_server(listener, context, obs):
+              try:
+                  with listener:
+                      listener.settimeout(9)
+                      conn, peer = listener.accept()
+                      obs["accepted"] = peer[0] == "127.0.0.1"
+                      with conn:
+                          conn.settimeout(6)
+                          try:
+                              with context.wrap_socket(conn, server_side=True) as stream:
+                                  obs["handshake"] = True
+                                  data = b""
+                                  while b"\r\n\r\n" not in data and len(data) < 8192:
+                                      chunk = stream.recv(min(1024, 8192-len(data)))
+                                      if not chunk:
+                                          break
+                                      data += chunk
+                                  obs["request"] = bool(data)
+                                  lines = data.split(b"\r\n")
+                                  obs["auth"] = sum(x == fake for x in lines)
+                                  obs["scope"] = (lines[0] == b"GET /v1/check HTTP/1.1"
+                                      and data.endswith(b"\r\n\r\n")
+                                      and sum(x.lower().startswith(b"authorization:") for x in lines) == 1
+                                      and not any(x.lower().startswith((b"proxy-authorization:", b"cookie:")) for x in lines))
+                                  if obs["scope"] and obs["auth"] == 1:
+                                      stream.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
+                          except ssl.SSLError:
+                              obs["tls_error"] = True
+                          except OSError:
+                              obs["io_error"] = True
+              except OSError:
+                  obs["listener_error"] = True
+          
+          with tempfile.TemporaryDirectory(prefix="tls-fixture-") as tmp:
+              workdir = pathlib.Path(tmp)
+              source = dict(os.environ)
+              poison = ["SSLKEYLOGFILE", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR",
+                        "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "CURL_HOME",
+                        "HOME", "USERPROFILE", "PATH", "CURL_SSL_BACKEND", "QLOGDIR", "SAMPLE_PRIVATE"]
+              for name in poison:
+                  source[name] = "SYNTHETIC_NOT_INHERITED"
+              env = child_environment(source, workdir)
+              allowed = {"SYSTEMROOT", "WINDIR", "TEMP", "TMP"}
+              # Verify actual process environment, not just the parent's mapping.
+              child = subprocess.run([sys.executable, "-I", "-c",
+                                      "import os;print(','.join(sorted(os.environ)))"],
+                                     env=env, cwd=workdir, capture_output=True, timeout=8, check=True)
+              actual = set(child.stdout.decode("ascii").strip().upper().split(","))
+              env_checks = [
+                  ("allowlist", set(k.upper() for k in env) == allowed),
+                  ("child_allowlist", actual == allowed),
+                  ("poison_absent", not actual.intersection(poison)),
+              ]
+              for label, ok in env_checks:
+                  print(("PASS_ENV " if ok else "FAIL_ENV ") + label, flush=True)
+              env_passed = sum(int(ok) for _, ok in env_checks)
+              print(f"ENV_BOUNDARY passed={env_passed} total=3", flush=True)
+              if env_passed != 3:
+                  raise SystemExit("ENV_FAILED")
+          
+              cert = workdir / "test-cert.pem"
+              key = workdir / "test-key.pem"
+              # Generated exclusively in the temporary directory; never install trust.
+              # Self-signed test CA/server cert, SAN deliberately restricted to one name.
+              gen = subprocess.run([str(openssl), "req", "-x509", "-newkey", "rsa:2048",
+                  "-sha256", "-nodes", "-days", "1", "-subj", "/CN=service.invalid",
+                  "-addext", "subjectAltName=DNS:service.invalid",
+                  "-addext", "basicConstraints=critical,CA:TRUE",
+                  "-addext", "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign",
+                  "-addext", "extendedKeyUsage=serverAuth",
+                  "-keyout", str(key), "-out", str(cert)],
+                  cwd=workdir, capture_output=True, timeout=20)
+              if gen.returncode != 0 or not cert.is_file() or not key.is_file():
+                  print("TLS_SETUP certificate_generation_failed", flush=True)
+                  raise SystemExit("TLS_SETUP_FAILED")
+              ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+              ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+              ctx.load_cert_chain(str(cert), str(key))
+          
+              def probe(label, host, trust_fixture):
+                  if host not in ("service.invalid", "wrong.invalid"):
+                      raise ValueError("FIXTURE_HOST")
+                  listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                  listener.bind(("127.0.0.1", 0))
+                  listener.listen(1)
+                  port = listener.getsockname()[1]
+                  obs = dict(accepted=False, handshake=False, request=False, auth=0,
+                             scope=False, tls_error=False, io_error=False, listener_error=False)
+                  worker = threading.Thread(target=fixture_server, args=(listener, ctx, obs), daemon=True)
+                  worker.start()
+                  # All URLs and resolve mappings below are fixed test literals or local port.
+                  args = [str(curl), "--disable", "--silent", "--show-error", "--http1.1",
+                          "--noproxy", "*", "--proto", "=https", "--tlsv1.2",
+                          "--connect-timeout", "4", "--max-time", "6", "--max-filesize", "65536",
+                          "--resolve", f"{host}:{port}:127.0.0.1", "--header", "@-"]
+                  if trust_fixture:
+                      args += ["--cacert", str(cert)]
+                  args += [f"https://{host}:{port}/v1/check"]
+                  assert all("SYNTHETIC_ONLY_123" not in arg for arg in args)
+                  # Fixed small fixture only. Production byte cap remains a separate gate.
+                  try:
+                      proc = subprocess.run(args, input=fake+b"\n", env=env, cwd=workdir,
+                                            capture_output=True, timeout=9)
+                      code = proc.returncode
+                      output_match = proc.stdout == b'{"ok":true}'
+                  except subprocess.TimeoutExpired:
+                      code = -999
+                      output_match = False
+                  finally:
+                      worker.join(10)
+                      listener.close()
+                  if label == "trusted_matching":
+                      ok = (code == 0 and output_match and obs["accepted"] and obs["handshake"]
+                            and obs["scope"] and obs["auth"] == 1 and not worker.is_alive())
+                  else:
+                      # Require a certificate validation failure, not arbitrary transport failure.
+                      ok = (code == 60 and obs["accepted"] and not obs["request"]
+                            and obs["auth"] == 0 and not worker.is_alive())
+                  print(("PASS_TLS " if ok else "FAIL_TLS ") + label, flush=True)
+                  print(f"TLS_RESULT {label} exit={code} accepted={obs['accepted']} handshake={obs['handshake']} request={obs['request']} authCount={obs['auth']} scope={obs['scope']} tlsError={obs['tls_error']} ioError={obs['io_error']} listenerError={obs['listener_error']} completed={not worker.is_alive()}", flush=True)
+                  return ok
+          
+              tls_passed = sum(int(probe(*case)) for case in [
+                  ("default_untrusted", "service.invalid", False),
+                  ("trusted_matching", "service.invalid", True),
+                  ("trusted_wrong_name", "wrong.invalid", True),
+              ])
+              print(f"TLS_BOUNDARY passed={tls_passed} total=3", flush=True)
+              if tls_passed != 3:
+                  raise SystemExit("TLS_BOUNDARY_FAILED")
