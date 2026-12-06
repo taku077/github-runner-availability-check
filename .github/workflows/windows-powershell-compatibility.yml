@@ -4549,12 +4549,12 @@ jobs:
               if($LASTEXITCODE -ne 0){throw 'D2_JOB_BOUNDARY_FAILED'}
           } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
 
-      - name: RV20-D3-R6 creation-time Job Object and isolated TLS
+      - name: RV20-D3-R7 creation-time Job Object and isolated TLS
         if: ${{ !cancelled() }}
         shell: powershell
         run: |
           $ErrorActionPreference='Stop'
-          $fixture=Join-Path $env:RUNNER_TEMP 'rv20d3-r6-generic-fixture.py'
+          $fixture=Join-Path $env:RUNNER_TEMP 'rv20d3-r7-generic-fixture.py'
           $source=@'
           """Synthetic isolated TLS harness under a creation-time Windows Job Object. No production authorization."""
           import ctypes as c
@@ -4612,6 +4612,11 @@ jobs:
               b=w.BOOL()
               checked(isin(process,job,c.byref(b)))
               return bool(b.value)
+          query_image=api("QueryFullProcessImageNameW",w.BOOL,w.HANDLE,w.DWORD,w.LPWSTR,c.POINTER(w.DWORD))
+          def image_is(handle,path):
+              buf=c.create_unicode_buffer(32768);size=w.DWORD(len(buf))
+              checked(query_image(handle,0,buf,c.byref(size)))
+              return os.path.normcase(buf.value)==os.path.normcase(str(path))
           def proc_handle(pid):
               h=open_process(SYNCHRONIZE|QUERY_LIMITED,False,pid)
               checked(h)
@@ -4768,13 +4773,24 @@ jobs:
                       print("D3_R1_STAGE signatureProbeReported=True",flush=True)
               print(f"D3_R1_LOG present=True bytes={size} lines={len(lines)}",flush=True)
               return lines
+          def replace_once(text,old,new):
+              if text.count(old)!=1:raise RuntimeError("ABORT_SOURCE_ANCHOR")
+              return text.replace(old,new,1)
+          def abort_source():
+              text=D1_SOURCE
+              line=next(x for x in text.splitlines() if x.startswith("PS_SOURCE = "))
+              ps=json.loads(line[len("PS_SOURCE = "):])
+              ps=replace_once(ps,"        $o.imageChecked=$true\n        $p.StandardInput.WriteLine","        $o.imageChecked=$true\n        $ids=$PID.ToString([Globalization.CultureInfo]::InvariantCulture)+','+$p.Id.ToString([Globalization.CultureInfo]::InvariantCulture)\n        [IO.File]::WriteAllText([IO.Path]::Combine($Work,'tls-pids'),$ids,[Text.Encoding]::ASCII)\n        $p.StandardInput.WriteLine")
+              text=replace_once(text,line,"PS_SOURCE = "+json.dumps(ps,ensure_ascii=False))
+              text=replace_once(text,"    cases=[\"valid\",\"bad_json\",\"untrusted\",\"wrong_name\",\"tampered\",\"wrong_hash\",\"oversize\",\"stall\",\"wrong_image\",\"wrong_cert\"]","    cases=[\"valid\"]")
+              return replace_once(text,"                if not obs[\"scope\"] or obs[\"auth\"]!=1: return\n                if case==\"stall\":","                if not obs[\"scope\"] or obs[\"auth\"]!=1: return\n                if case==\"valid\":\n                    # Negative test: actual scoped local TLS request received; no reply sent.\n                    ids=(work/\"tls-pids\").read_text(encoding=\"ascii\")\n                    if len(ids)>21 or not re.fullmatch(r\"[1-9][0-9]{0,9},[1-9][0-9]{0,9}\",ids):return\n                    marker=pathlib.Path(__file__).parent/\"tls-ready\"\n                    tmp_marker=marker.with_suffix(\".tmp\")\n                    tmp_marker.write_text(ids,encoding=\"ascii\")\n                    tmp_marker.replace(marker)\n                    stop.wait(5)\n                    return\n                if case==\"stall\":")
           def run_case(case,work):
-              job=new_job();pi=None;child=None
+              job=new_job();pi=None;child=None;pschild=None
               try:
                   script=work/"worker.py"
-                  if case=="tls":
-                      # Preserve exact D1 source in a separate module. Fixed local execution only.
-                      (work/"d1.py").write_text(D1_SOURCE,encoding="utf-8")
+                  if case in ("tls","tls_abort"):
+                      # Preserve normal D1 source; separate derived fixture for the negative test.
+                      (work/"d1.py").write_text(D1_SOURCE if case=="tls" else abort_source(),encoding="utf-8")
                       script.write_text("import contextlib,runpy,pathlib\np=pathlib.Path(__file__).parent\nwith (p/'result.log').open('w',encoding='utf-8') as f, contextlib.redirect_stdout(f), contextlib.redirect_stderr(f):\n    runpy.run_path(str(p/'d1.py'),run_name='__main__')\n",encoding="ascii")
                   else:
                       script.write_text("import os,pathlib,subprocess,sys,time\np=pathlib.Path(__file__).parent\nchild=subprocess.Popen([sys.executable,'-I','-c','import time; time.sleep(40)'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True)\n(p/'ready.tmp').write_text(str(child.pid),encoding='ascii')\n(p/'ready.tmp').replace(p/'ready')\ntime.sleep(40)\n",encoding="ascii")
@@ -4787,6 +4803,35 @@ jobs:
                       raise RuntimeError("PRE_RESUME_MEMBERSHIP")
                   if stats(job)[1]!=1:raise RuntimeError("PRE_RESUME_ACCOUNTING")
                   if resume(pi.hThread)!=1:raise RuntimeError("RESUME_STATE")
+                  if case=="tls_abort":
+                      marker=work/"tls-ready"
+                      deadline=time.monotonic()+40
+                      while not marker.exists() and time.monotonic()<deadline and wait(pi.hProcess,0)==WAIT_TIMEOUT:
+                          time.sleep(.02)
+                      if not marker.is_file() or marker.stat().st_size>21:return False
+                      ids=marker.read_text(encoding="ascii").split(",")
+                      if len(ids)!=2 or not all(x.isascii() and x.isdecimal() and 0<int(x)<=4294967295 for x in ids):return False
+                      psid,curlid=map(int,ids)
+                      if len({psid,curlid,pi.dwProcessId})!=3:return False
+                      pschild=proc_handle(psid);child=proc_handle(curlid)
+                      handles=(pi.hProcess,pschild,child)
+                      if not all(in_job(x,job) and wait(x,0)==WAIT_TIMEOUT for x in handles):return False
+                      if stats(job)[1]<3:return False
+                      # Independently query the actual image paths before terminating only this fixture job.
+                      root=pathlib.Path(os.environ["SystemRoot"])
+                      if not image_is(pschild,root/"System32"/"WindowsPowerShell"/"v1.0"/"powershell.exe"):return False
+                      if not image_is(child,root/"System32"/"curl.exe"):return False
+                      checked(terminate(job,90))
+                      ended=all(wait(x,5000)==WAIT_OBJECT_0 for x in handles)
+                      codes=[]
+                      if ended:
+                          for x in handles:
+                              code=w.DWORD()
+                              checked(exit_code(x,c.byref(code)))
+                              codes.append(code.value)
+                      drained=drain(job)
+                      print(f"D3_OBS tls_abort scopedRequest=True allMembers=True imageMatch=True allExited={ended} exit90={codes==[90,90,90]} drained={drained} active={stats(job)[1]}",flush=True)
+                      return ended and codes==[90,90,90] and drained and stats(job)[1]==0
                   if case=="tls":
                       state=wait(pi.hProcess,65000)
                       if state!=WAIT_OBJECT_0:
@@ -4830,19 +4875,21 @@ jobs:
               except (OSError,ValueError,RuntimeError,UnicodeError) as e:
                   print("D3_UNRESOLVED "+case+" reason="+type(e).__name__,flush=True)
                   return False
-              finally:cleanup(job,pi,child)
+              finally:
+                  if pschild:close(pschild)
+                  cleanup(job,pi,child)
           
           if __name__=="__main__":
               if os.name!="nt" or c.sizeof(c.c_void_p)!=8:raise SystemExit("HOLD_NATIVE")
               passed=0
               with tempfile.TemporaryDirectory(prefix="d3-job-fixture-") as tmp:
-                  for case in ("invalid_job","deadline","tls"):
+                  for case in ("invalid_job","deadline","tls","tls_abort"):
                       work=pathlib.Path(tmp)/case;work.mkdir()
                       ok=run_case(case,work)
                       passed+=int(ok)
                       print(("PASS_D3 " if ok else "FAIL_D3 ")+case,flush=True)
-              print(f"D3_BOUNDARY passed={passed} total=3",flush=True)
-              if passed!=3:raise SystemExit("D3_BOUNDARY_FAILED")
+              print(f"D3_BOUNDARY passed={passed} total=4",flush=True)
+              if passed!=4:raise SystemExit("D3_BOUNDARY_FAILED")
           '@
           try {
               [IO.File]::WriteAllText($fixture,$source,[Text.UTF8Encoding]::new($false))
