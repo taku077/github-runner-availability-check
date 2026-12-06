@@ -4549,12 +4549,12 @@ jobs:
               if($LASTEXITCODE -ne 0){throw 'D2_JOB_BOUNDARY_FAILED'}
           } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
 
-      - name: RV20-D3-R9 creation-time Job Object and isolated TLS
+      - name: RV20-D3-R10 creation-time Job Object and isolated TLS
         if: ${{ !cancelled() }}
         shell: powershell
         run: |
           $ErrorActionPreference='Stop'
-          $fixture=Join-Path $env:RUNNER_TEMP 'rv20d3-r9-generic-fixture.py'
+          $fixture=Join-Path $env:RUNNER_TEMP 'rv20d3-r10-generic-fixture.py'
           $source=@'
           """Synthetic isolated TLS harness under a creation-time Windows Job Object. No production authorization."""
           import ctypes as c
@@ -4809,6 +4809,9 @@ jobs:
               text=replace_once(text,"                obs[\"response_sent\"]=True","                obs[\"response_sent\"]=True\n                if case==\"no_length_clean\":\n                    raw=stream.unwrap()\n                    raw.close()\n                    obs[\"clean_shutdown\"]=True")
               text=replace_once(text,"                \"no_length\":{\"HOLD:LENGTH\"},","                \"no_length\":{\"HOLD:LENGTH\"},\n                \"no_length_clean\":{\"HOLD:LENGTH\"},")
               text=replace_once(text,"        passed+=int(ok)","        if case==\"no_length_clean\":ok=ok and obs.get(\"clean_shutdown\") is True\n        if case in (\"no_length\",\"no_length_clean\"):\n            allowed={\"HOLD:LENGTH\",\"HOLD:PROCESS_RESULT\",\"HOLD:SIZE\",\"HOLD:ENCODING\",\"HOLD:DUPLICATE_HEADER\",\"HOLD_PIPE_DEADLINE\",\"PASS_ENVELOPE_ONLY\",\"NO_RESULT\",\"HOLD:HTTP_STATUS\",\"HOLD:HEADER_BOUNDARY\",\"HOLD:MEDIA\",\"HOLD:RAW_PROFILE\",\"HOLD_STDOUT_CAP\",\"HOLD_STDERR_CAP\"}\n            safe_status=status if isinstance(status,str) and status in allowed else \"OTHER\"\n            code=out.get(\"exitCode\")\n            safe_code=str(code) if type(code) is int and -999<=code<=255 else \"OTHER\"\n            checks=(gate,stable,out.get(\"childExited\") is True,out.get(\"versionExited\") is True,not th.is_alive(),not extra,obs[\"accepted\"],obs[\"tls\"],obs[\"scope\"],obs[\"auth\"]==1,obs.get(\"response_sent\") is True,not obs[\"io_error\"],out.get(\"started\") is True,out.get(\"preamble\")==0,out.get(\"envCount\")==4,out.get(\"imageChecked\") is True,out.get(\"stdinSent\") is True,obs.get(\"clean_shutdown\") is True)\n            print(\"D3_R9_FRAME \"+case+\" \"+safe_status+\" \"+safe_code+\" \"+\"\".join(\"1\" if x else \"0\" for x in checks),flush=True)\n        passed+=int(ok)")
+              # R10: distinguish transport rejection from parser rejection; never accept either response.
+              text=replace_once(text,"                \"no_length\":{\"HOLD:LENGTH\"},\n                \"no_length_clean\":{\"HOLD:LENGTH\"},","                \"no_length\":{\"HOLD:PROCESS_RESULT\"},\n                \"no_length_clean\":{\"HOLD:LENGTH\"},")
+              text=replace_once(text,"        if case==\"no_length_clean\":ok=ok and obs.get(\"clean_shutdown\") is True","        if case==\"no_length\":\n            ok=ok and type(out.get(\"exitCode\")) is int and out[\"exitCode\"]==56 and obs.get(\"clean_shutdown\") is not True\n        if case==\"no_length_clean\":\n            ok=ok and type(out.get(\"exitCode\")) is int and out[\"exitCode\"]==0 and obs.get(\"clean_shutdown\") is True")
               return text
           def run_case(case,work):
               job=new_job();pi=None;child=None;pschild=None
