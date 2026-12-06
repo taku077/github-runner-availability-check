@@ -5785,7 +5785,7 @@ jobs:
               & python -I $fixture
               if($LASTEXITCODE -ne 0){throw 'TLS_PIPE_BUDGET_FAILED'}
           } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
-      - name: RV22-D3D1 generic independent outer Job watchdog
+      - name: RV22-D3D1R2 generic outer Job scope diagnostics
         if: always()
         shell: powershell
         run: |
@@ -6048,6 +6048,20 @@ jobs:
                   for h in owned:close(h)
                   close(job)
           
+          # Fixed-size diagnostic query; never emit actual PIDs or image paths.
+          class DiagnosticPidList(c.Structure):
+              _fields_=[("assigned",w.DWORD),("listed",w.DWORD),("ids",c.c_size_t*8)]
+          
+          def pid_observation(job,root_pid,child_pid):
+              value=DiagnosticPidList()
+              if not query(job,3,c.byref(value),c.sizeof(value),None):
+                  return "unavailable"
+              if value.listed>8:return "out_of_range"
+              ids=set(value.ids[:value.listed])
+              return ("assigned="+str(value.assigned)+" listed="+str(value.listed)
+                      +" root="+str(root_pid in ids)+" child="+str(child_pid in ids)
+                      +" exact="+str(ids=={root_pid,child_pid}))
+          
           def supervise(work,mode):
               work.mkdir()
               job=new_job();owned=[];pi=None;child=None
@@ -6073,8 +6087,17 @@ jobs:
                               if not pid.isdecimal() or not 0<int(pid)<=4294967295 or int(pid)==pi.dwProcessId:
                                   raise RuntimeError("CHILD_PID")
                               child=proc_handle(int(pid))
-                              if not in_job(child,job) or not image_is(child,sys.executable) or wait(child,0)!=WAIT_TIMEOUT or stats(job)[1]!=2:
-                                  raise RuntimeError("OUTER_CHILD_SCOPE")
+                              # Preserve all original predicates; evaluate separately to identify the failing boundary.
+                              member=in_job(child,job)
+                              image=image_is(child,sys.executable)
+                              suspended_live=wait(child,0)==WAIT_TIMEOUT
+                              total,active=stats(job)
+                              print("OUTER_SCOPE_DIAG "+mode+" member="+str(member)+" image="+str(image)
+                                    +" live="+str(suspended_live)+" total="+str(total)+" active="+str(active)
+                                    +" pidlist="+pid_observation(job,pi.dwProcessId,int(pid)),flush=True)
+                              if not (member and image and suspended_live and active==2):
+                                  print("OUTER_CHILD_SCOPE "+mode,flush=True)
+                                  return False
                               acknowledged=True
                               mark(work,"ack","ok")
                       if state==WAIT_OBJECT_0:
@@ -6102,14 +6125,28 @@ jobs:
                   child_ok=(child is None or (wait(child,0)==WAIT_OBJECT_0 and get_code(child)==90))
                   return mode!="normal" and boot and live and scoped and root_ok and child_ok
               finally:
-                  if pi is not None:
-                      if wait(pi.hProcess,0)!=WAIT_OBJECT_0:
-                          terminate(job,91)
-                          wait(pi.hProcess,1000)
-                      close(pi.hThread);close(pi.hProcess)
-                  if child:close(child)
-                  for h in owned:close(h)
-                  close(job)
+                  # No retry or next case if this fixture's cleanup cannot be established.
+                  cleanup_ok=True
+                  try:
+                      if pi is not None:
+                          if wait(pi.hProcess,0)!=WAIT_OBJECT_0 or stats(job)[1]!=0:
+                              checked(terminate(job,91))
+                          end=time.monotonic()+5
+                          while time.monotonic()<end:
+                              if (wait(pi.hProcess,0)==WAIT_OBJECT_0 and stats(job)[1]==0
+                                      and (child is None or wait(child,0)==WAIT_OBJECT_0)):
+                                  break
+                              time.sleep(.005)
+                          cleanup_ok=(wait(pi.hProcess,0)==WAIT_OBJECT_0 and stats(job)[1]==0
+                                      and (child is None or wait(child,0)==WAIT_OBJECT_0))
+                          print("OUTER_CLEANUP "+mode+" confirmed="+str(cleanup_ok),flush=True)
+                  finally:
+                      if pi is not None:
+                          close(pi.hThread);close(pi.hProcess)
+                      if child:close(child)
+                      for h in owned:close(h)
+                      close(job)
+                  if not cleanup_ok:raise RuntimeError("CLEANUP_UNCONFIRMED")
           
           def watchdog_main():
               results=[]
