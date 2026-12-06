@@ -3762,12 +3762,12 @@ jobs:
               if($LASTEXITCODE -ne 0){throw 'RV20_INTEGRATION_FAILED'}
           } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
 
-      - name: RV20-C-R3 native identity and signature boundary
+      - name: RV20-C-R4 native identity and signature boundary
         if: ${{ !cancelled() }}
         shell: powershell
         run: |
           $ErrorActionPreference='Stop'
-          $fixture=Join-Path $env:RUNNER_TEMP 'rv20c-r3-generic-fixture.py'
+          $fixture=Join-Path $env:RUNNER_TEMP 'rv20c-r4-generic-fixture.py'
           $source=@'
           """Read-only native file identity and isolated synthetic sharing tests, Windows x64.
           No actual credentials, cloud APIs, system file modification or production authorization.
@@ -3849,6 +3849,40 @@ jobs:
               except OSError as e: return getattr(e,"winerror",None)==32
               close(h)
               return False
+          def build_unsigned_fixture(work,env):
+              # Build only a harmless, never-executed test assembly with the existing OS compiler.
+              import struct
+              csc=root/"Microsoft.NET"/"Framework64"/"v4.0.30319"/"csc.exe"
+              if not csc.is_file(): raise RuntimeError("COMPILER_MISSING")
+              source=work/"unsigned.cs"
+              target=work/"unsigned.exe"
+              if source.exists() or target.exists(): raise RuntimeError("FIXTURE_EXISTS")
+              source.write_text("internal static class Fixture { public static void Main() {} }\n",encoding="ascii")
+              p=subprocess.run([str(csc),"/nologo","/noconfig","/target:exe","/platform:x64",
+                                "/out:"+str(target),str(source)],
+                               env=env,cwd=work,stdin=subprocess.DEVNULL,capture_output=True,timeout=20)
+              print("UNSIGNED_BUILD exit="+str(p.returncode)+" stdoutBytes="+str(len(p.stdout))+" stderrBytes="+str(len(p.stderr)),flush=True)
+              if p.returncode or p.stderr or not target.is_file(): raise RuntimeError("COMPILER_FAILED")
+              h=acquire(target)
+              try:
+                  data=target.read_bytes()
+                  if not 256<=len(data)<=MAX_BYTES or data[:2]!=b"MZ": raise ValueError("DOS_HEADER")
+                  off=struct.unpack_from("<I",data,60)[0]
+                  if off+24>len(data) or data[off:off+4]!=b"PE\0\0": raise ValueError("PE_HEADER")
+                  machine,sections=struct.unpack_from("<HH",data,off+4)
+                  optional_size=struct.unpack_from("<H",data,off+20)[0]
+                  opt=off+24
+                  if machine!=0x8664 or not 1<=sections<=96 or optional_size<152 or opt+optional_size+40*sections>len(data):
+                      raise ValueError("PE_LAYOUT")
+                  if struct.unpack_from("<H",data,opt)[0]!=0x20b: raise ValueError("PE32_PLUS")
+                  count=struct.unpack_from("<I",data,opt+108)[0]
+                  if count<5 or struct.unpack_from("<II",data,opt+112+4*8)!=(0,0):
+                      raise ValueError("CERTIFICATE_TABLE")
+                  if hashlib.sha256(data).hexdigest()!=digest(h): raise ValueError("FIXTURE_HASH")
+              finally: close(h)
+              print("UNSIGNED_PE format=PE32+ certificateTable=empty executed=False",flush=True)
+              return target
+          
           def stage_report(label,raw):
               if type(raw) is not bytes: raw=b""
               markers=[b"STAGE_ENTER",b"STAGE_MODULE",b"STAGE_SIGNATURE",b"STAGE_HASH"]
@@ -3861,8 +3895,8 @@ jobs:
               # Target is data in the child environment, never interpolated in command text.
               if len(args)!=1 or not isinstance(args[0],pathlib.Path): raise ValueError("TARGET")
               target=args[0]
-              if target not in (curl,cwd/"renamed.exe"): raise ValueError("TARGET_SCOPE")
-              label="system" if target==curl else "unsigned"
+              if target not in (curl,cwd/"renamed.exe",cwd/"unsigned.exe"): raise ValueError("TARGET_SCOPE")
+              label="system" if target==curl else ("unsigned" if target.name=="unsigned.exe" else "non_pe")
               local=dict(env)
               local["PSModulePath"]=str(exe.parent/"Modules")
               local["RV20_FIXTURE_TARGET"]=str(target)
@@ -3899,6 +3933,7 @@ jobs:
               m=re.fullmatch(r"SIGNATURE_RESULT\|(Valid|UnknownError|NotSigned|HashMismatch|NotTrusted|NotSupportedFileFormat|Incompatible)\|([0-9a-f]{64}|)",results[0])
               if m is None: raise RuntimeError("SIGNATURE_PROFILE")
               status,cert=m.groups()
+              print("SIGNATURE_STATUS "+label+" status="+status+" certPresent="+str(bool(cert)),flush=True)
               return {"valid":status=="Valid","certHash":cert,"status":status}
           
           def run_arch(exe,env,cwd):
@@ -3989,8 +4024,12 @@ jobs:
                   print("SIGNATURE_OBSERVATION status="+str(sig.get("status") if type(sig) is dict else "UNKNOWN")+
                         " handleUnchanged="+str(unchanged)+" independentPin=False productionAuthorized=False",flush=True)
               finally: close(h)
-              bad=observed("unsigned_signature",lambda: run_ps(ps64,signature,[renamed],env,work))
-              passed+=emit("reject_unsigned_fixture",type(bad) is dict and bad.get("status") in ("NotSigned","NotSupportedFileFormat"))
+              # Preserve the prior malformed-input observation as a separate diagnostic.
+              non_pe=observed("non_pe_signature",lambda: run_ps(ps64,signature,[renamed],env,work))
+              print("NON_PE_OBSERVATION status="+str(non_pe.get("status") if type(non_pe) is dict else "UNKNOWN"),flush=True)
+              unsigned=observed("unsigned_build",lambda: build_unsigned_fixture(work,env))
+              bad=observed("unsigned_signature",lambda: run_ps(ps64,signature,[unsigned],env,work)) if unsigned is not None else None
+              passed+=emit("reject_unsigned_fixture",type(bad) is dict and bad.get("status")=="NotSigned" and bad.get("certHash")=="")
               # Original architecture acceptance retained; change only probe representation.
               # A missing result must not be confused with a 32-bit False.
               arch64=observed("native_ps64",lambda: run_arch(ps64,env,work))
