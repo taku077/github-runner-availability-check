@@ -3761,3 +3761,178 @@ jobs:
               & python -I $fixture
               if($LASTEXITCODE -ne 0){throw 'RV20_INTEGRATION_FAILED'}
           } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
+
+      - name: RV20-C native identity and signature boundary
+        if: ${{ !cancelled() }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $fixture=Join-Path $env:RUNNER_TEMP 'rv20c-generic-fixture.py'
+          $source=@'
+          """Read-only native file identity and isolated synthetic sharing tests, Windows x64.
+          No actual credentials, cloud APIs, system file modification or production authorization.
+          """
+          import ctypes as c
+          from ctypes import wintypes as w
+          import hashlib
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import tempfile
+          
+          k=c.WinDLL("kernel32",use_last_error=True)
+          def api(name,restype,*args):
+              f=getattr(k,name); f.restype=restype; f.argtypes=args
+              return f
+          current=api("GetCurrentProcess",w.HANDLE)
+          wow=api("IsWow64Process2",w.BOOL,w.HANDLE,c.POINTER(w.USHORT),c.POINTER(w.USHORT))
+          sysdir=api("GetSystemDirectoryW",w.UINT,w.LPWSTR,w.UINT)
+          open_file=api("CreateFileW",w.HANDLE,w.LPCWSTR,w.DWORD,w.DWORD,w.LPVOID,w.DWORD,w.DWORD,w.HANDLE)
+          close=api("CloseHandle",w.BOOL,w.HANDLE)
+          final_path=api("GetFinalPathNameByHandleW",w.DWORD,w.HANDLE,w.LPWSTR,w.DWORD,w.DWORD)
+          file_info=api("GetFileInformationByHandleEx",w.BOOL,w.HANDLE,c.c_int,w.LPVOID,w.DWORD)
+          read_file=api("ReadFile",w.BOOL,w.HANDLE,w.LPVOID,w.DWORD,c.POINTER(w.DWORD),w.LPVOID)
+          seek=api("SetFilePointerEx",w.BOOL,w.HANDLE,c.c_longlong,c.POINTER(c.c_longlong),w.DWORD)
+          INVALID=c.c_void_p(-1).value
+          READ=0x80000000
+          WRITE=0x40000000
+          DELETE=0x00010000
+          SHARE_READ=1
+          OPEN_EXISTING=3
+          FILE_ATTRIBUTE_NORMAL=0x80
+          FILE_ATTRIBUTE_REPARSE_POINT=0x400
+          MAX_BYTES=16*1024*1024
+          
+          class FileId(c.Structure):
+              _fields_=[("volume",c.c_ulonglong),("id",c.c_ubyte*16)]
+          class Tag(c.Structure):
+              _fields_=[("attrs",w.DWORD),("tag",w.DWORD)]
+          
+          def checked(result):
+              if not result: raise c.WinError(c.get_last_error())
+          def acquire(path,access=READ,share=SHARE_READ):
+              h=open_file(str(path),access,share,None,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,None)
+              if h==INVALID: raise c.WinError(c.get_last_error())
+              return h
+          def identity(h):
+              i=FileId(); tag=Tag()
+              checked(file_info(h,18,c.byref(i),c.sizeof(i)))  # FileIdInfo
+              checked(file_info(h,9,c.byref(tag),c.sizeof(tag)))  # FileAttributeTagInfo
+              b=c.create_unicode_buffer(32768)
+              n=final_path(h,b,len(b),0)
+              if not n or n>=len(b): raise OSError("FINAL_PATH")
+              return (i.volume,bytes(i.id),b.value,tag.attrs)
+          def digest(h):
+              checked(seek(h,0,None,0))
+              sha=hashlib.sha256(); total=0
+              buf=c.create_string_buffer(65536); n=w.DWORD()
+              while True:
+                  checked(read_file(h,buf,len(buf),c.byref(n),None))
+                  if not n.value: break
+                  total+=n.value
+                  if total>MAX_BYTES: raise ValueError("HASH_CAP")
+                  sha.update(buf.raw[:n.value])
+              return sha.hexdigest()
+          def native_x64():
+              process=w.USHORT(); machine=w.USHORT()
+              checked(wow(current(),c.byref(process),c.byref(machine)))
+              return c.sizeof(c.c_void_p)==8 and process.value==0 and machine.value==0x8664
+          def same_file(a,b):
+              return a[:2]==b[:2]
+          def pin_match(expected,observed):
+              return (type(expected) is str and type(observed) is str and
+                      re.fullmatch("[0-9a-f]{64}",expected) is not None and expected==observed)
+          def denied(path,access):
+              try: h=acquire(path,access,7)
+              except OSError as e: return getattr(e,"winerror",None)==32
+              close(h)
+              return False
+          def run_ps(exe,script,args,env,cwd):
+              p=subprocess.run([str(exe),"-NoProfile","-NonInteractive","-File",str(script),*map(str,args)],
+                               env=env,cwd=cwd,capture_output=True,timeout=20)
+              if p.returncode or len(p.stdout)>8192 or p.stderr: raise RuntimeError("PS_PROBE_FAILED")
+              return json.loads(p.stdout.decode("ascii").strip())
+          def emit(name,ok):
+              print(("PASS_NATIVE " if ok else "FAIL_NATIVE ")+name,flush=True)
+              return int(bool(ok))
+          
+          if not native_x64(): raise SystemExit("HOLD_NATIVE_ARCH")
+          buf=c.create_unicode_buffer(32768)
+          n=sysdir(buf,len(buf))
+          if not n or n>=len(buf): raise SystemExit("HOLD_SYSTEM_DIRECTORY")
+          system=pathlib.Path(buf.value)
+          root=system.parent
+          if system.name.casefold()!="system32" or not system.is_absolute(): raise SystemExit("HOLD_SYSTEM_DIRECTORY")
+          curl=system/"curl.exe"
+          ps64=system/"WindowsPowerShell"/"v1.0"/"powershell.exe"
+          ps32=root/"SysWOW64"/"WindowsPowerShell"/"v1.0"/"powershell.exe"
+          if not all(p.is_file() for p in (curl,ps64,ps32)): raise SystemExit("HOLD_TOOLS")
+          passed=emit("native_x64",True)
+          with tempfile.TemporaryDirectory(prefix="native-identity-fixture-") as tmp:
+              work=pathlib.Path(tmp)
+              env={"SystemRoot":str(root),"WINDIR":str(root),"TEMP":tmp,"TMP":tmp}
+              arch=work/"arch.ps1"
+              arch.write_text("[pscustomobject]@{native64=([Environment]::Is64BitProcess -and [Environment]::Is64BitOperatingSystem)} | ConvertTo-Json -Compress",encoding="ascii")
+              passed+=emit("native_ps64",run_ps(ps64,arch,[],env,work)=={"native64":True})
+              passed+=emit("reject_ps32",run_ps(ps32,arch,[],env,work)=={"native64":False})
+              # Only temporary synthetic files are subjected to write/delete access probes.
+              a=work/"a.exe"; b=work/"b.exe"
+              a.write_bytes(b"synthetic file identity"); b.write_bytes(a.read_bytes())
+              h=acquire(a)
+              try:
+                  i=identity(h); sha=digest(h)
+                  other=acquire(a)
+                  try: passed+=emit("same_handle_identity",same_file(i,identity(other)) and digest(other)==sha)
+                  finally: close(other)
+                  other=acquire(b)
+                  try: passed+=emit("same_bytes_different_identity",not same_file(i,identity(other)) and digest(other)==sha)
+                  finally: close(other)
+                  passed+=emit("deny_write_share",denied(a,WRITE))
+                  passed+=emit("deny_delete_share",denied(a,DELETE))
+                  passed+=emit("locked_content_unchanged",digest(h)==sha and identity(h)==i)
+              finally: close(h)
+              # After releasing lock, synthetic file can be renamed: no permanent ACL changes.
+              renamed=work/"renamed.exe"; a.rename(renamed)
+              passed+=emit("release_allows_rename",renamed.exists() and not a.exists())
+              signature=work/"signature.ps1"
+              signature.write_text(r"""param([string]$Target)
+          $ErrorActionPreference='Stop'
+          $s=Get-AuthenticodeSignature -LiteralPath $Target
+          $h=''
+          if($null -ne $s.SignerCertificate){
+              $sha=[Security.Cryptography.SHA256]::Create()
+              try{$h=([BitConverter]::ToString($sha.ComputeHash($s.SignerCertificate.RawData))).Replace('-','').ToLowerInvariant()}
+              finally{$sha.Dispose()}
+          }
+          [pscustomobject]@{valid=($s.Status -eq 'Valid');certHash=$h;status=[string]$s.Status} | ConvertTo-Json -Compress
+          """,encoding="ascii")
+              bad=run_ps(ps64,signature,[renamed],env,work)
+              passed+=emit("reject_unsigned_fixture",bad.get("valid") is False)
+              # System executable: read-only handle throughout observation, no write probe.
+              h=acquire(curl)
+              try:
+                  i=identity(h); sha=digest(h)
+                  expected="\\\\?\\"+str(curl)
+                  passed+=emit("native_final_path",i[2].casefold()==expected.casefold() and not (i[3]&FILE_ATTRIBUTE_REPARSE_POINT))
+                  other=acquire(curl)
+                  try: passed+=emit("native_identity_reopen",same_file(i,identity(other)) and digest(other)==sha)
+                  finally: close(other)
+                  sig=run_ps(ps64,signature,[curl],env,work)
+                  cert=sig.get("certHash")
+                  observed_valid=sig.get("valid") is True and pin_match(cert,cert)
+                  passed+=emit("native_signature_os_valid",observed_valid)
+                  passed+=emit("reject_wrong_cert_pin",observed_valid and not pin_match("0"*64,cert))
+                  passed+=emit("native_unchanged_after_signature",identity(h)==i and digest(h)==sha)
+                  print("SIGNATURE_OBSERVATION status="+str(sig.get("status"))+
+                        " independentPin=False productionAuthorized=False",flush=True)
+              finally: close(h)
+          print(f"NATIVE_BOUNDARY passed={passed} total=15",flush=True)
+          if passed!=15: raise SystemExit("NATIVE_BOUNDARY_FAILED")
+          '@
+          try {
+              [IO.File]::WriteAllText($fixture,$source,[Text.UTF8Encoding]::new($false))
+              & python -I $fixture
+              if($LASTEXITCODE -ne 0){throw 'NATIVE_BOUNDARY_FAILED'}
+          } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
