@@ -3762,12 +3762,12 @@ jobs:
               if($LASTEXITCODE -ne 0){throw 'RV20_INTEGRATION_FAILED'}
           } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
 
-      - name: RV20-C-R2 native identity and signature boundary
+      - name: RV20-C-R3 native identity and signature boundary
         if: ${{ !cancelled() }}
         shell: powershell
         run: |
           $ErrorActionPreference='Stop'
-          $fixture=Join-Path $env:RUNNER_TEMP 'rv20c-r2-generic-fixture.py'
+          $fixture=Join-Path $env:RUNNER_TEMP 'rv20c-r3-generic-fixture.py'
           $source=@'
           """Read-only native file identity and isolated synthetic sharing tests, Windows x64.
           No actual credentials, cloud APIs, system file modification or production authorization.
@@ -3849,11 +3849,58 @@ jobs:
               except OSError as e: return getattr(e,"winerror",None)==32
               close(h)
               return False
+          def stage_report(label,raw):
+              if type(raw) is not bytes: raw=b""
+              markers=[b"STAGE_ENTER",b"STAGE_MODULE",b"STAGE_SIGNATURE",b"STAGE_HASH"]
+              seen=[x.decode("ascii") for x in raw.splitlines() if x in markers]
+              print("SIGNATURE_STAGES "+label+" "+",".join(seen)+" stdoutBytes="+str(len(raw)),flush=True)
+              return seen
+          
           def run_ps(exe,script,args,env,cwd):
-              p=subprocess.run([str(exe),"-NoProfile","-NonInteractive","-File",str(script),*map(str,args)],
-                               env=env,cwd=cwd,stdin=subprocess.DEVNULL,capture_output=True,timeout=20)
-              if p.returncode or len(p.stdout)>8192 or p.stderr: raise RuntimeError("PS_PROBE_FAILED")
-              return json.loads(p.stdout.decode("ascii").strip())
+              # Fixed built-in cmdlet, no script-policy or trust-policy changes.
+              # Target is data in the child environment, never interpolated in command text.
+              if len(args)!=1 or not isinstance(args[0],pathlib.Path): raise ValueError("TARGET")
+              target=args[0]
+              if target not in (curl,cwd/"renamed.exe"): raise ValueError("TARGET_SCOPE")
+              label="system" if target==curl else "unsigned"
+              local=dict(env)
+              local["PSModulePath"]=str(exe.parent/"Modules")
+              local["RV20_FIXTURE_TARGET"]=str(target)
+              local["PSModuleAnalysisCachePath"]=str(cwd/"ModuleAnalysisCache")
+              cmd=r"""$ErrorActionPreference='Stop'
+          [Console]::WriteLine('STAGE_ENTER')
+          $PSModuleAutoLoadingPreference='None'
+          $manifest=[IO.Path]::Combine($PSHOME,'Modules','Microsoft.PowerShell.Security','Microsoft.PowerShell.Security.psd1')
+          Import-Module -Name $manifest -ErrorAction Stop
+          [Console]::WriteLine('STAGE_MODULE')
+          $s=Microsoft.PowerShell.Security\Get-AuthenticodeSignature -LiteralPath $env:RV20_FIXTURE_TARGET
+          [Console]::WriteLine('STAGE_SIGNATURE')
+          $h=''
+          if($null -ne $s.SignerCertificate){
+              $sha=[Security.Cryptography.SHA256]::Create()
+              try{$h=([BitConverter]::ToString($sha.ComputeHash($s.SignerCertificate.RawData))).Replace('-','').ToLowerInvariant()}
+              finally{$sha.Dispose()}
+          }
+          [Console]::WriteLine('STAGE_HASH')
+          [Console]::WriteLine('SIGNATURE_RESULT|'+[string]$s.Status+'|'+$h)
+          """
+              try:
+                  p=subprocess.run([str(exe),"-NoProfile","-NonInteractive","-Command",cmd],
+                                   env=local,cwd=cwd,stdin=subprocess.DEVNULL,capture_output=True,timeout=20)
+              except subprocess.TimeoutExpired as e:
+                  stage_report(label,e.stdout)
+                  raise
+              stages=stage_report(label,p.stdout)
+              print("SIGNATURE_PROCESS "+label+" exit="+str(p.returncode)+" stderrBytes="+str(len(p.stderr)),flush=True)
+              if p.returncode or p.stderr or len(p.stdout)>8192: raise RuntimeError("PS_PROBE_FAILED")
+              if stages!=["STAGE_ENTER","STAGE_MODULE","STAGE_SIGNATURE","STAGE_HASH"]: raise RuntimeError("STAGE_PROFILE")
+              results=[x for x in p.stdout.decode("ascii").splitlines() if x.startswith("SIGNATURE_RESULT|")]
+              if len(results)!=1: raise RuntimeError("SIGNATURE_RESULT")
+              m=re.fullmatch(r"SIGNATURE_RESULT\|(Valid|UnknownError|NotSigned|HashMismatch|NotTrusted|NotSupportedFileFormat|Incompatible)\|([0-9a-f]{64}|)",results[0])
+              if m is None: raise RuntimeError("SIGNATURE_PROFILE")
+              status,cert=m.groups()
+              return {"valid":status=="Valid","certHash":cert,"status":status}
+          
           def run_arch(exe,env,cwd):
               # Fixed expression, no profile, no module autoload for JSON conversion.
               cmd="[Console]::WriteLine([Environment]::Is64BitProcess -and [Environment]::Is64BitOperatingSystem)"
@@ -3920,18 +3967,7 @@ jobs:
               # After releasing lock, synthetic file can be renamed: no permanent ACL changes.
               renamed=work/"renamed.exe"; a.rename(renamed)
               passed+=emit("release_allows_rename",renamed.exists() and not a.exists())
-              signature=work/"signature.ps1"
-              signature.write_text(r"""param([string]$Target)
-          $ErrorActionPreference='Stop'
-          $s=Get-AuthenticodeSignature -LiteralPath $Target
-          $h=''
-          if($null -ne $s.SignerCertificate){
-              $sha=[Security.Cryptography.SHA256]::Create()
-              try{$h=([BitConverter]::ToString($sha.ComputeHash($s.SignerCertificate.RawData))).Replace('-','').ToLowerInvariant()}
-              finally{$sha.Dispose()}
-          }
-          [pscustomobject]@{valid=($s.Status -eq 'Valid');certHash=$h;status=[string]$s.Status} | ConvertTo-Json -Compress
-          """,encoding="ascii")
+              signature=None # fixed command in run_ps; no script file execution
               # System executable: read-only handle throughout observation, no write probe.
               h=acquire(curl)
               try:
@@ -3954,7 +3990,7 @@ jobs:
                         " handleUnchanged="+str(unchanged)+" independentPin=False productionAuthorized=False",flush=True)
               finally: close(h)
               bad=observed("unsigned_signature",lambda: run_ps(ps64,signature,[renamed],env,work))
-              passed+=emit("reject_unsigned_fixture",type(bad) is dict and bad.get("valid") is False)
+              passed+=emit("reject_unsigned_fixture",type(bad) is dict and bad.get("status") in ("NotSigned","NotSupportedFileFormat"))
               # Original architecture acceptance retained; change only probe representation.
               # A missing result must not be confused with a 32-bit False.
               arch64=observed("native_ps64",lambda: run_arch(ps64,env,work))
