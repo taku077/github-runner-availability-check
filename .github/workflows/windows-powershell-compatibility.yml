@@ -5785,3 +5785,353 @@ jobs:
               & python -I $fixture
               if($LASTEXITCODE -ne 0){throw 'TLS_PIPE_BUDGET_FAILED'}
           } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
+      - name: RV22-D3D1 generic independent outer Job watchdog
+        if: always()
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fixture = Join-Path $env:RUNNER_TEMP ('outer-watchdog-' + [Guid]::NewGuid().ToString('N') + '.py')
+          $source = @'
+          """Generic synthetic bounded pipe test under a creation-time Windows Job Object. No production authorization."""
+          import ctypes as c
+          from ctypes import wintypes as w
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          
+          k=c.WinDLL("kernel32",use_last_error=True)
+          def api(name,result,*args):
+              fn=getattr(k,name);fn.restype=result;fn.argtypes=args
+              return fn
+          class BasicLimit(c.Structure):
+              _fields_=[("PerProcessUserTimeLimit",c.c_longlong),
+                        ("PerJobUserTimeLimit",c.c_longlong),
+                        ("LimitFlags",w.DWORD),
+                        ("MinimumWorkingSetSize",c.c_size_t),
+                        ("MaximumWorkingSetSize",c.c_size_t),
+                        ("ActiveProcessLimit",w.DWORD),
+                        ("Affinity",c.c_size_t),
+                        ("PriorityClass",w.DWORD),
+                        ("SchedulingClass",w.DWORD)]
+          class IoCounters(c.Structure):
+              _fields_=[(name,c.c_ulonglong) for name in
+                        ("ReadOperationCount","WriteOperationCount","OtherOperationCount",
+                         "ReadTransferCount","WriteTransferCount","OtherTransferCount")]
+          class ExtendedLimit(c.Structure):
+              _fields_=[("BasicLimitInformation",BasicLimit),("IoInfo",IoCounters),
+                        ("ProcessMemoryLimit",c.c_size_t),("JobMemoryLimit",c.c_size_t),
+                        ("PeakProcessMemoryUsed",c.c_size_t),("PeakJobMemoryUsed",c.c_size_t)]
+          create=api("CreateJobObjectW",w.HANDLE,w.LPVOID,w.LPCWSTR)
+          set_info=api("SetInformationJobObject",w.BOOL,w.HANDLE,c.c_int,w.LPVOID,w.DWORD)
+          query=api("QueryInformationJobObject",w.BOOL,w.HANDLE,c.c_int,w.LPVOID,w.DWORD,c.POINTER(w.DWORD))
+          assign=api("AssignProcessToJobObject",w.BOOL,w.HANDLE,w.HANDLE)
+          current=api("GetCurrentProcess",w.HANDLE)
+          isin=api("IsProcessInJob",w.BOOL,w.HANDLE,w.HANDLE,c.POINTER(w.BOOL))
+          get_flags=api("GetHandleInformation",w.BOOL,w.HANDLE,c.POINTER(w.DWORD))
+          open_process=api("OpenProcess",w.HANDLE,w.DWORD,w.BOOL,w.DWORD)
+          wait=api("WaitForSingleObject",w.DWORD,w.HANDLE,w.DWORD)
+          close=api("CloseHandle",w.BOOL,w.HANDLE)
+          KILL_ON_CLOSE=0x2000
+          BREAKAWAY=0x0800|0x1000
+          SYNCHRONIZE=0x00100000
+          QUERY_LIMITED=0x1000
+          WAIT_OBJECT_0=0
+          WAIT_TIMEOUT=258
+          
+          def checked(value):
+              if not value: raise c.WinError(c.get_last_error())
+          def in_job(process,job):
+              b=w.BOOL()
+              checked(isin(process,job,c.byref(b)))
+              return bool(b.value)
+          query_image=api("QueryFullProcessImageNameW",w.BOOL,w.HANDLE,w.DWORD,w.LPWSTR,c.POINTER(w.DWORD))
+          def image_is(handle,path):
+              buf=c.create_unicode_buffer(32768);size=w.DWORD(len(buf))
+              checked(query_image(handle,0,buf,c.byref(size)))
+              return os.path.normcase(buf.value)==os.path.normcase(str(path))
+          def proc_handle(pid):
+              h=open_process(SYNCHRONIZE|QUERY_LIMITED,False,pid)
+              checked(h)
+              return h
+          
+          class Startup(c.Structure):
+              _fields_=[("cb",w.DWORD),("lpReserved",w.LPWSTR),("lpDesktop",w.LPWSTR),
+                        ("lpTitle",w.LPWSTR),("dwX",w.DWORD),("dwY",w.DWORD),
+                        ("dwXSize",w.DWORD),("dwYSize",w.DWORD),("dwXCountChars",w.DWORD),
+                        ("dwYCountChars",w.DWORD),("dwFillAttribute",w.DWORD),("dwFlags",w.DWORD),
+                        ("wShowWindow",w.WORD),("cbReserved2",w.WORD),("lpReserved2",w.LPVOID),
+                        ("hStdInput",w.HANDLE),("hStdOutput",w.HANDLE),("hStdError",w.HANDLE)]
+          class StartupEx(c.Structure):
+              _fields_=[("StartupInfo",Startup),("lpAttributeList",w.LPVOID)]
+          class ProcessInfo(c.Structure):
+              _fields_=[("hProcess",w.HANDLE),("hThread",w.HANDLE),("dwProcessId",w.DWORD),("dwThreadId",w.DWORD)]
+          class Accounting(c.Structure):
+              _fields_=[("TotalUserTime",c.c_longlong),("TotalKernelTime",c.c_longlong),
+                        ("ThisPeriodTotalUserTime",c.c_longlong),("ThisPeriodTotalKernelTime",c.c_longlong),
+                        ("TotalPageFaultCount",w.DWORD),("TotalProcesses",w.DWORD),
+                        ("ActiveProcesses",w.DWORD),("TotalTerminatedProcesses",w.DWORD)]
+          init_attr=api("InitializeProcThreadAttributeList",w.BOOL,w.LPVOID,w.DWORD,w.DWORD,c.POINTER(c.c_size_t))
+          update_attr=api("UpdateProcThreadAttribute",w.BOOL,w.LPVOID,w.DWORD,c.c_size_t,w.LPVOID,c.c_size_t,w.LPVOID,c.POINTER(c.c_size_t))
+          delete_attr=api("DeleteProcThreadAttributeList",None,w.LPVOID)
+          create_process=api("CreateProcessW",w.BOOL,w.LPCWSTR,w.LPWSTR,w.LPVOID,w.LPVOID,w.BOOL,w.DWORD,w.LPVOID,w.LPCWSTR,c.POINTER(StartupEx),c.POINTER(ProcessInfo))
+          resume=api("ResumeThread",w.DWORD,w.HANDLE)
+          terminate=api("TerminateJobObject",w.BOOL,w.HANDLE,w.UINT)
+          terminate_process=api("TerminateProcess",w.BOOL,w.HANDLE,w.UINT)
+          exit_code=api("GetExitCodeProcess",w.BOOL,w.HANDLE,c.POINTER(w.DWORD))
+          JOB_LIST=0x0002000D
+          CREATE_FLAGS=0x00080000|0x00000004|0x00000400|0x08000000
+          
+          def new_job():
+              job=create(None,None)
+              checked(job)
+              try:
+                  limits=ExtendedLimit()
+                  limits.BasicLimitInformation.LimitFlags=KILL_ON_CLOSE
+                  checked(set_info(job,9,c.byref(limits),c.sizeof(limits)))
+                  actual=ExtendedLimit();flags=w.DWORD()
+                  checked(query(job,9,c.byref(actual),c.sizeof(actual),None))
+                  checked(get_flags(job,c.byref(flags)))
+                  if actual.BasicLimitInformation.LimitFlags!=KILL_ON_CLOSE or flags.value&1:
+                      raise RuntimeError("JOB_POLICY")
+                  return job
+              except BaseException:
+                  close(job);raise
+          def stats(job):
+              a=Accounting()
+              checked(query(job,1,c.byref(a),c.sizeof(a),None))
+              return a.TotalProcesses,a.ActiveProcesses
+          
+          
+          # Isolated generic pipe fixture. No network, external data, or credential reads.
+          class Security(c.Structure):
+              _fields_=[("nLength",w.DWORD),("lpSecurityDescriptor",w.LPVOID),("bInheritHandle",w.BOOL)]
+          create_pipe=api("CreatePipe",w.BOOL,c.POINTER(w.HANDLE),c.POINTER(w.HANDLE),c.POINTER(Security),w.DWORD)
+          set_flags=api("SetHandleInformation",w.BOOL,w.HANDLE,w.DWORD,w.DWORD)
+          peek=api("PeekNamedPipe",w.BOOL,w.HANDLE,w.LPVOID,w.DWORD,c.POINTER(w.DWORD),c.POINTER(w.DWORD),c.POINTER(w.DWORD))
+          read=api("ReadFile",w.BOOL,w.HANDLE,w.LPVOID,w.DWORD,c.POINTER(w.DWORD),w.LPVOID)
+          HANDLE_LIST=0x00020002
+          BROKEN_PIPE=109
+          STARTF_USESTDHANDLES=0x100
+          CHUNK=4096
+          DISCARD_CAP=131072
+          
+          def pipe_pair():
+              a,b=w.HANDLE(),w.HANDLE()
+              sa=Security(c.sizeof(Security),None,True)
+              checked(create_pipe(c.byref(a),c.byref(b),c.byref(sa),4096))
+              return a.value,b.value
+          
+          def launch(job,work,code,handles):
+              size=c.c_size_t()
+              init_attr(None,2,0,c.byref(size))
+              if not 0<size.value<=65536:raise RuntimeError("ATTR_SIZE")
+              storage=c.create_string_buffer(size.value)
+              checked(init_attr(storage,2,0,c.byref(size)))
+              try:
+                  jobs=(w.HANDLE*1)(job)
+                  inherit=(w.HANDLE*3)(*handles)
+                  checked(update_attr(storage,0,JOB_LIST,jobs,c.sizeof(jobs),None,None))
+                  checked(update_attr(storage,0,HANDLE_LIST,inherit,c.sizeof(inherit),None,None))
+                  si=StartupEx();si.StartupInfo.cb=c.sizeof(si);si.lpAttributeList=c.cast(storage,w.LPVOID)
+                  si.StartupInfo.dwFlags=STARTF_USESTDHANDLES
+                  si.StartupInfo.hStdInput,si.StartupInfo.hStdOutput,si.StartupInfo.hStdError=handles
+                  cmd=c.create_unicode_buffer(subprocess.list2cmdline([sys.executable,"-I","-c",code]))
+                  root=os.environ.get("SystemRoot")
+                  if not root or not pathlib.Path(root).is_absolute():raise RuntimeError("SYSTEMROOT")
+                  env={"SYSTEMROOT":root,"WINDIR":root,"TEMP":str(work),"TMP":str(work)}
+                  block=c.create_unicode_buffer("\0".join(k+"="+v for k,v in sorted(env.items()))+"\0\0")
+                  pi=ProcessInfo()
+                  checked(create_process(sys.executable,cmd,None,None,True,CREATE_FLAGS,block,str(work),c.byref(si),c.byref(pi)))
+                  return pi
+              finally:delete_attr(storage)
+          
+          def available(h):
+              n=w.DWORD()
+              if peek(h,None,0,None,c.byref(n),None):return n.value
+              if c.get_last_error()==BROKEN_PIPE:return None
+              raise c.WinError(c.get_last_error())
+          
+          def take(h,n):
+              if not 1<=n<=CHUNK:raise RuntimeError("READ_BOUND")
+              buf=c.create_string_buffer(n);got=w.DWORD()
+              checked(read(h,buf,n,c.byref(got),None))
+              if not 1<=got.value<=n:raise RuntimeError("READ_RESULT")
+              return buf.raw[:got.value]
+          
+          def settle(job,pi,readers,until,discard):
+              # Only the private pipes. No unbounded read or wait. After termination, discard
+              # buffered synthetic bytes under a separate cap; do not treat closing a handle as EOF.
+              eof=[False,False];dropped=0
+              while time.monotonic()<until:
+                  for i,h in enumerate(readers):
+                      if eof[i]:continue
+                      n=available(h)
+                      if n is None:eof[i]=True
+                      elif n and discard:
+                          if dropped>=DISCARD_CAP:return False
+                          part=take(h,min(CHUNK,n,DISCARD_CAP-dropped));dropped+=len(part)
+                      elif n:return False
+                  if all(eof) and wait(pi.hProcess,0)==WAIT_OBJECT_0 and stats(job)[1]==0:return True
+                  time.sleep(.005)
+              return False
+          
+          
+          # Generic independent-process watchdog fixture, not a live deployment.
+          # The worker intentionally uses synchronous blocking ReadFile without PeekNamedPipe.
+          # The parent owns an outer Job and can terminate it without worker cooperation.
+          def mark(work,name,value):
+              temp=work/(name+".tmp")
+              temp.write_text(value,encoding="ascii")
+              temp.replace(work/name)
+          
+          def small_marker(work,name,cap):
+              p=work/name
+              if not p.is_file():return None
+              with p.open("rb") as f:
+                  raw=f.read(cap+1)
+              if not 0<len(raw)<=cap:raise RuntimeError("MARKER_SIZE")
+              return raw.decode("ascii")
+          
+          def get_code(handle):
+              x=w.DWORD()
+              checked(exit_code(handle,c.byref(x)))
+              return x.value
+          
+          def prepared_pipes(owned):
+              for _ in range(3):owned.extend(pipe_pair())
+              ir,iw,orr,ow,er,ew=owned
+              for h in (iw,orr,er):checked(set_flags(h,1,0))
+              checked(close(iw));owned.remove(iw)
+              return (ir,ow,ew),(orr,er)
+          
+          def close_writers(owned,handles):
+              for h in handles:
+                  checked(close(h));owned.remove(h)
+          
+          def scope(job,pi):
+              return in_job(pi.hProcess,job) and wait(pi.hProcess,0)==WAIT_TIMEOUT and stats(job)[1]==1
+          
+          def worker(work,mode):
+              mark(work,"boot","ready")
+              if mode=="startup_stall":
+                  time.sleep(30)
+                  raise RuntimeError("UNEXPECTED_WAKE")
+              job=new_job();owned=[];pi=None
+              try:
+                  writers,readers=prepared_pipes(owned)
+                  code=("import os,msvcrt\nmsvcrt.setmode(1,os.O_BINARY)\nos.write(1,b'X')\n"
+                        if mode=="normal" else "import time\ntime.sleep(30)\n")
+                  pi=launch(job,work,code,writers)
+                  if not scope(job,pi):raise RuntimeError("INNER_SCOPE")
+                  close_writers(owned,writers)
+                  mark(work,"child",str(pi.dwProcessId))
+                  until=time.monotonic()+10
+                  while small_marker(work,"ack",2)!="ok":
+                      if time.monotonic()>=until:raise RuntimeError("ACK_TIMEOUT")
+                      time.sleep(.005)
+                  if resume(pi.hThread)!=1:raise RuntimeError("INNER_RESUME")
+                  # Marker immediately before the deliberately synchronous call.
+                  mark(work,"read_enter","yes")
+                  data=take(readers[0],1)
+                  mark(work,"read_return","yes")
+                  if mode!="normal" or data!=b"X":raise RuntimeError("UNEXPECTED_READ")
+                  if not settle(job,pi,readers,time.monotonic()+3,False) or get_code(pi.hProcess)!=0:
+                      raise RuntimeError("INNER_DRAIN")
+              finally:
+                  if pi is not None:
+                      if wait(pi.hProcess,0)!=WAIT_OBJECT_0:terminate(job,91)
+                      close(pi.hThread);close(pi.hProcess)
+                  for h in owned:close(h)
+                  close(job)
+          
+          def supervise(work,mode):
+              work.mkdir()
+              job=new_job();owned=[];pi=None;child=None
+              # Deadline starts before process creation; no reset on the worker's progress.
+              until=time.monotonic()+(12 if mode=="normal" else 5)
+              try:
+                  writers,readers=prepared_pipes(owned)
+                  script=str(pathlib.Path(__file__).resolve())
+                  code=("import runpy,sys\nsys.argv="+repr([script,"--worker",str(work),mode])+
+                        "\nrunpy.run_path("+repr(script)+",run_name='__main__')\n")
+                  pi=launch(job,work,code,writers)
+                  if not scope(job,pi) or not image_is(pi.hProcess,sys.executable):raise RuntimeError("OUTER_SCOPE")
+                  close_writers(owned,writers)
+                  if time.monotonic()>=until:raise RuntimeError("PRE_RESUME_DEADLINE")
+                  if resume(pi.hThread)!=1:raise RuntimeError("OUTER_RESUME")
+                  acknowledged=False
+                  while time.monotonic()<until:
+                      state=wait(pi.hProcess,0)
+                      if state not in (WAIT_OBJECT_0,WAIT_TIMEOUT):raise RuntimeError("ROOT_WAIT")
+                      if not acknowledged and mode!="startup_stall":
+                          pid=small_marker(work,"child",10)
+                          if pid is not None:
+                              if not pid.isdecimal() or not 0<int(pid)<=4294967295 or int(pid)==pi.dwProcessId:
+                                  raise RuntimeError("CHILD_PID")
+                              child=proc_handle(int(pid))
+                              if not in_job(child,job) or not image_is(child,sys.executable) or wait(child,0)!=WAIT_TIMEOUT or stats(job)[1]!=2:
+                                  raise RuntimeError("OUTER_CHILD_SCOPE")
+                              acknowledged=True
+                              mark(work,"ack","ok")
+                      if state==WAIT_OBJECT_0:
+                          if mode!="normal":return False
+                          return (acknowledged and small_marker(work,"read_enter",3)=="yes"
+                              and small_marker(work,"read_return",3)=="yes"
+                              and wait(child,0)==WAIT_OBJECT_0 and get_code(child)==0
+                              and get_code(pi.hProcess)==0
+                              and settle(job,pi,readers,min(until,time.monotonic()+3),False))
+                      time.sleep(.005)
+                  # Independent observer: the worker cannot reset this deadline.
+                  boot=small_marker(work,"boot",5)=="ready"
+                  live=wait(pi.hProcess,0)==WAIT_TIMEOUT and in_job(pi.hProcess,job)
+                  if mode=="blocking_read":
+                      scoped=(acknowledged and child is not None and in_job(child,job)
+                          and wait(child,0)==WAIT_TIMEOUT and stats(job)[1]==2
+                          and small_marker(work,"read_enter",3)=="yes"
+                          and not (work/"read_return").exists())
+                  elif mode=="startup_stall":
+                      scoped=(child is None and stats(job)[1]==1 and not (work/"child").exists())
+                  else:scoped=False
+                  checked(terminate(job,90))
+                  settled=settle(job,pi,readers,time.monotonic()+5,True)
+                  root_ok=settled and get_code(pi.hProcess)==90
+                  child_ok=(child is None or (wait(child,0)==WAIT_OBJECT_0 and get_code(child)==90))
+                  return mode!="normal" and boot and live and scoped and root_ok and child_ok
+              finally:
+                  if pi is not None:
+                      if wait(pi.hProcess,0)!=WAIT_OBJECT_0:
+                          terminate(job,91)
+                          wait(pi.hProcess,1000)
+                      close(pi.hThread);close(pi.hProcess)
+                  if child:close(child)
+                  for h in owned:close(h)
+                  close(job)
+          
+          def watchdog_main():
+              results=[]
+              with tempfile.TemporaryDirectory(prefix="outer-job-watchdog-") as td:
+                  root=pathlib.Path(td)
+                  for mode in ("normal","blocking_read","startup_stall"):
+                      ok=supervise(root/mode,mode)
+                      results.append(bool(ok))
+                      print(("PASS " if ok else "FAIL ")+"watchdog_"+mode,flush=True)
+              print("OUTER_WATCHDOG passed="+str(sum(results))+" total="+str(len(results)),flush=True)
+              if len(results)!=3 or not all(results):raise SystemExit(1)
+          
+          if __name__=="__main__":
+              if len(sys.argv)==4 and sys.argv[1]=="--worker" and sys.argv[3] in ("normal","blocking_read","startup_stall"):
+                  worker(pathlib.Path(sys.argv[2]),sys.argv[3])
+              elif len(sys.argv)==1:
+                  watchdog_main()
+              else:
+                  raise SystemExit(2)
+          '@
+          try {
+              [IO.File]::WriteAllText($fixture,$source,[Text.UTF8Encoding]::new($false))
+              & python -I $fixture
+              if($LASTEXITCODE -ne 0){throw 'OUTER_WATCHDOG_FAILED'}
+          } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
