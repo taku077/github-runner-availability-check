@@ -2436,3 +2436,277 @@ jobs:
               & python -I $fixture
               if($LASTEXITCODE -ne 0){throw 'DUAL_SIGNER_BOUNDARY_FAILED'}
           } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
+
+      - name: RV22-D3E10 generic checkpoint binding
+        if: ${{ !cancelled() }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $fixture=Join-Path $env:RUNNER_TEMP 'rv22d3e10-generic-checkpoint.py'
+          $source=@'
+          """Offline synthetic trust-policy test. No production keys, executables, or authorization."""
+          import hashlib
+          import hmac
+          import json
+          import re
+          
+          ROLES = ("helper", "openssl", "python", "reference")
+          SCOPE = "synthetic-verifier-bundle-v1"
+          MAX_META = 4096
+          MAX_ARTIFACT = 1048576
+          
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+          
+          def hex_digest(value):
+              return type(value) is str and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+          
+          def number(value):
+              return type(value) is int and 0 <= value <= 2**63-1
+          
+          def canonical(value):
+              return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+          
+          def unique(items):
+              out = {}
+              for key, value in items:
+                  if key in out:
+                      raise ValueError("duplicate")
+                  out[key] = value
+              return out
+          
+          def verify(raw, artifacts, pin_a, pin_b, floor, now):
+              # Both pins and the floor simulate separately authenticated inputs.
+              # Their authenticity and persistence are NOT implemented by this test.
+              if not hex_digest(pin_a) or not hex_digest(pin_b):
+                  return "HOLD_ANCHOR"
+              if not hmac.compare_digest(pin_a, pin_b):
+                  return "HOLD_SPLIT_VIEW"
+              if type(floor) is not tuple or len(floor) != 2 or not number(floor[0]) or floor[0] < 1 or not hex_digest(floor[1]) or not number(now):
+                  return "HOLD_POLICY"
+              if type(raw) is not bytes or not 1 <= len(raw) <= MAX_META:
+                  return "HOLD_INPUT"
+              observed = digest(raw)
+              if not hmac.compare_digest(observed, pin_a):
+                  return "HOLD_MANIFEST"
+              try:
+                  obj = json.loads(raw.decode("ascii"), object_pairs_hook=unique)
+                  if type(obj) is not dict or set(obj) != {"scope", "version", "created", "expires", "artifacts"} or canonical(obj) != raw:
+                      return "HOLD_SCHEMA"
+                  if any(not number(obj[k]) for k in ("version", "created", "expires")) or type(obj["scope"]) is not str:
+                      return "HOLD_SCHEMA"
+                  if obj["scope"] != SCOPE:
+                      return "HOLD_SCOPE"
+                  if obj["version"] < floor[0]:
+                      return "HOLD_ROLLBACK"
+                  if obj["version"] == floor[0] and not hmac.compare_digest(observed, floor[1]):
+                      return "HOLD_EQUIVOCATION"
+                  if obj["version"] > floor[0] + 1:
+                      return "HOLD_VERSION_GAP"
+                  if not obj["created"] <= now < obj["expires"] or not 1 <= obj["expires"] - obj["created"] <= 60:
+                      return "HOLD_TIME"
+                  entries = obj["artifacts"]
+                  if type(entries) is not dict or set(entries) != set(ROLES):
+                      return "HOLD_SCHEMA"
+                  if type(artifacts) is not dict or set(artifacts) != set(ROLES):
+                      return "HOLD_ARTIFACT_SET"
+                  for role in ROLES:
+                      entry, data = entries[role], artifacts[role]
+                      if type(entry) is not dict or set(entry) != {"size", "sha256"} or not number(entry["size"]) or not 1 <= entry["size"] <= MAX_ARTIFACT or not hex_digest(entry["sha256"]):
+                          return "HOLD_SCHEMA"
+                      if type(data) is not bytes or len(data) != entry["size"]:
+                          return "HOLD_ARTIFACT_SIZE"
+                      if not hmac.compare_digest(digest(data), entry["sha256"]):
+                          return "HOLD_ARTIFACT_HASH"
+              except (ValueError, TypeError, RecursionError, OverflowError):
+                  return "HOLD_SCHEMA"
+              return "PASS_SYNTHETIC_ONLY"
+          
+          
+          # Two separate keys simulate separately operated signers. All keys are disposable
+          # and generated on this CI runner; no actual independent trust domain is claimed.
+          import pathlib
+          import shutil
+          import subprocess
+          import tempfile
+          
+          SIGNERS = ("a", "b")
+          DOMAIN = b"synthetic-verifier-trust-policy-v1\x00"
+          DER_PREFIX = bytes.fromhex("302a300506032b6570032100")
+          
+          def signed_bytes(role, raw):
+              return DOMAIN + role.encode("ascii") + b"\x00" + raw
+          
+          def run_tool(exe, args):
+              if not pathlib.Path(exe).is_absolute():
+                  raise ValueError("absolute executable required")
+              return subprocess.run([exe]+list(args), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=5, check=False).returncode
+          
+          def key_ok(key):
+              return type(key) is bytes and len(key)==44 and key.startswith(DER_PREFIX)
+          
+          def verify_signature_pair(raw, keys, signatures, anchors, exe):
+              if type(raw) is not bytes or not 1<=len(raw)<=MAX_META:
+                  return "HOLD_INPUT"
+              if type(anchors) is not dict or set(anchors)!=set(SIGNERS) or any(not hex_digest(x) for x in anchors.values()):
+                  return "HOLD_SIGNER_ANCHOR"
+              if hmac.compare_digest(anchors["a"], anchors["b"]):
+                  return "HOLD_SIGNER_ANCHOR"
+              if type(keys) is not dict or set(keys)!=set(SIGNERS) or any(not key_ok(x) for x in keys.values()):
+                  return "HOLD_SIGNER_KEY"
+              if any(not hmac.compare_digest(digest(keys[role]), anchors[role]) for role in SIGNERS):
+                  return "HOLD_SIGNER_KEY"
+              if type(signatures) is not dict or set(signatures)!=set(SIGNERS) or any(type(x) is not bytes or len(x)!=64 for x in signatures.values()):
+                  return "HOLD_SIGNER_INPUT"
+              try:
+                  with tempfile.TemporaryDirectory(prefix="synthetic-dual-verify-") as temp:
+                      root=pathlib.Path(temp)
+                      for role in SIGNERS:
+                          key=root/(role+".der"); msg=root/(role+".msg"); sig=root/(role+".sig")
+                          key.write_bytes(keys[role]); msg.write_bytes(signed_bytes(role,raw)); sig.write_bytes(signatures[role])
+                          code=run_tool(exe,["pkeyutl","-verify","-rawin","-pubin","-keyform","DER","-inkey",str(key),"-in",str(msg),"-sigfile",str(sig)])
+                          if code!=0:
+                              return "HOLD_SIGNER_SIGNATURE"
+              except (OSError, ValueError, subprocess.TimeoutExpired):
+                  return "HOLD_SIGNER_VERIFIER"
+              return "PASS_SIGNATURE_PAIR"
+          
+          def verify_dual(raw, artifacts, keys, signatures, anchors, floor, now, exe):
+              status=verify_signature_pair(raw,keys,signatures,anchors,exe)
+              if status!="PASS_SIGNATURE_PAIR":return status
+              pin=digest(raw)
+              return verify(raw, artifacts, pin, pin, floor, now)
+          
+          
+          CHECKPOINT_DOMAIN=b"synthetic-checkpoint-v1\x00"
+          CHECKPOINT_SCOPE="synthetic-checkpoint-v1"
+          
+          def consume(raw, artifacts, keys, signatures, anchors, checkpoint, witness_keys, witness_signatures,
+                      witness_anchors, expected_checkpoint, challenge, now, exe):
+              # The expected digest and challenge represent externally authenticated inputs.
+              # This fixture neither persists them nor contacts an external witness.
+              if not hex_digest(expected_checkpoint) or type(challenge) is not str or re.fullmatch(r"[0-9a-f]{32}",challenge) is None or not number(now):
+                  return "HOLD_CHECKPOINT_POLICY"
+              if type(anchors) is not dict or type(witness_anchors) is not dict or set(anchors)!=set(SIGNERS) or set(witness_anchors)!=set(SIGNERS):
+                  return "HOLD_CHECKPOINT_ANCHOR"
+              if any(not hex_digest(v) for v in list(anchors.values())+list(witness_anchors.values())):
+                  return "HOLD_CHECKPOINT_ANCHOR"
+              if len(set(anchors.values())|set(witness_anchors.values()))!=4:
+                  return "HOLD_CHECKPOINT_ANCHOR"
+              if type(checkpoint) is not bytes or not 1<=len(checkpoint)<=MAX_META-len(CHECKPOINT_DOMAIN):
+                  return "HOLD_CHECKPOINT_INPUT"
+              if not hmac.compare_digest(digest(checkpoint),expected_checkpoint):
+                  return "HOLD_CHECKPOINT_PIN"
+              status=verify_signature_pair(CHECKPOINT_DOMAIN+checkpoint,witness_keys,witness_signatures,witness_anchors,exe)
+              if status!="PASS_SIGNATURE_PAIR":return "HOLD_CHECKPOINT_SIGNATURE"
+              try:
+                  record=json.loads(checkpoint.decode("ascii"),object_pairs_hook=unique)
+                  if type(record) is not dict or set(record)!={"scope","challenge","version","manifest","created","expires","signers"} or canonical(record)!=checkpoint:
+                      return "HOLD_CHECKPOINT_SCHEMA"
+                  if record["scope"]!=CHECKPOINT_SCOPE or record["challenge"]!=challenge:
+                      return "HOLD_CHECKPOINT_SCOPE"
+                  if record["signers"]!=digest(canonical(anchors)):
+                      return "HOLD_CHECKPOINT_SCOPE"
+                  if any(not number(record[k]) for k in ("version","created","expires")) or record["version"]<1 or not hex_digest(record["manifest"]):
+                      return "HOLD_CHECKPOINT_SCHEMA"
+                  if not record["created"]<=now<record["expires"] or not 1<=record["expires"]-record["created"]<=60:
+                      return "HOLD_CHECKPOINT_TIME"
+              except (ValueError,TypeError,RecursionError,OverflowError):
+                  return "HOLD_CHECKPOINT_SCHEMA"
+              # Verify the candidate against the authenticated version/digest floor.
+              return verify_dual(raw,artifacts,keys,signatures,anchors,(record["version"],record["manifest"]),now,exe)
+          
+          def main():
+              found=shutil.which("openssl")
+              if not found:
+                  raise SystemExit("HOLD_SIGNER_VERIFIER")
+              exe=str(pathlib.Path(found).resolve())
+              blobs={role:("synthetic-only:"+role).encode("ascii") for role in ROLES}
+              entries={role:{"size":len(data),"sha256":digest(data)} for role,data in blobs.items()}
+              base={"scope":SCOPE,"version":1,"created":1000,"expires":1060,"artifacts":entries}
+              old=canonical(base); new=canonical(dict(base,version=2))
+              fork=canonical(dict(base,expires=1059))
+              wrong_scope=canonical(dict(base,version=2,scope="other"))
+              expired=canonical(dict(base,version=2,expires=1020))
+              floor1=(1,digest(old)); floor2=(2,digest(new))
+              with tempfile.TemporaryDirectory(prefix="synthetic-dual-signer-") as temp:
+                  root=pathlib.Path(temp)
+                  keys={}
+                  for role in ("a","b","c","d","e"):
+                      priv=root/(role+".pem"); pub=root/(role+".der")
+                      if run_tool(exe,["genpkey","-algorithm","ED25519","-out",str(priv)])!=0:
+                          raise SystemExit("SIGNER_FIXTURE_KEYGEN")
+                      if run_tool(exe,["pkey","-in",str(priv),"-pubout","-outform","DER","-out",str(pub)])!=0:
+                          raise SystemExit("SIGNER_FIXTURE_PUBKEY")
+                      if pub.stat().st_size!=44:
+                          raise SystemExit("SIGNER_FIXTURE_KEYSIZE")
+                      keys[role]=pub.read_bytes()
+                  if any(not key_ok(k) for k in keys.values()) or len(set(keys.values()))!=5:
+                      raise SystemExit("SIGNER_FIXTURE_KEYS")
+                  trusted={r:keys[r] for r in SIGNERS}
+                  anchors={r:digest(trusted[r]) for r in SIGNERS}
+                  def sign(role,raw,private_role=None):
+                      msg=root/"message"; sig=root/"signature"
+                      msg.write_bytes(signed_bytes(role,raw))
+                      if run_tool(exe,["pkeyutl","-sign","-rawin","-inkey",str(root/((private_role or role)+".pem")),"-in",str(msg),"-out",str(sig)])!=0:
+                          raise SystemExit("SIGNER_FIXTURE_SIGN")
+                      if sig.stat().st_size!=64:
+                          raise SystemExit("SIGNER_FIXTURE_SIGSIZE")
+                      return sig.read_bytes()
+                  def both(raw):
+                      return {r:sign(r,raw) for r in SIGNERS}
+                  sig_old=both(old); sig_new=both(new)
+                  witness_keys={"a":keys["d"],"b":keys["e"]}
+                  witness_anchors={r:digest(witness_keys[r]) for r in SIGNERS}
+                  challenge="a"*32
+                  record={"scope":CHECKPOINT_SCOPE,"challenge":challenge,"version":2,"manifest":digest(new),"created":1000,"expires":1060,"signers":digest(canonical(anchors))}
+                  current=canonical(record)
+                  old_checkpoint=canonical(dict(record,version=1,manifest=digest(old)))
+                  def witness(raw):
+                      return {r:sign(r,CHECKPOINT_DOMAIN+raw,k) for r,k in (("a","d"),("b","e"))}
+                  ws=witness(current)
+                  cases=[]
+                  def add(name,want,raw=new,ss=sig_new,cp=current,wkeys=witness_keys,wss=ws,wa=witness_anchors,pin=digest(current),ch=challenge,now=1030,artifacts=blobs):
+                      cases.append((name,want,raw,ss,cp,wkeys,wss,wa,pin,ch,now,artifacts))
+                  add("current","PASS_SYNTHETIC_ONLY")
+                  add("next","PASS_SYNTHETIC_ONLY",raw=canonical(dict(base,version=3)),ss=both(canonical(dict(base,version=3))))
+                  add("signed_old_candidate","HOLD_ROLLBACK",raw=old,ss=sig_old)
+                  add("stale_checkpoint","HOLD_CHECKPOINT_PIN",cp=old_checkpoint,wss=witness(old_checkpoint))
+                  add("missing_external_pin","HOLD_CHECKPOINT_POLICY",pin=None)
+                  add("missing_challenge","HOLD_CHECKPOINT_POLICY",ch=None)
+                  add("wrong_challenge","HOLD_CHECKPOINT_SCOPE",ch="b"*32)
+                  add("expired_checkpoint","HOLD_CHECKPOINT_TIME",now=1060)
+                  add("missing_checkpoint","HOLD_CHECKPOINT_INPUT",cp=None)
+                  add("wrong_checkpoint_signature","HOLD_CHECKPOINT_SIGNATURE",wss=dict(ws,b=bytes([ws["b"][0]^1])+ws["b"][1:]))
+                  add("missing_witness_signature","HOLD_CHECKPOINT_SIGNATURE",wss={"a":ws["a"]})
+                  add("bundle_key_reuse","HOLD_CHECKPOINT_ANCHOR",wa=anchors,wkeys=trusted,wss=both(CHECKPOINT_DOMAIN+current))
+                  add("witness_key_substitution","HOLD_CHECKPOINT_SIGNATURE",wkeys=dict(witness_keys,b=keys["c"]))
+                  fork2=canonical(dict(base,version=2,expires=1059))
+                  add("signed_same_version_fork","HOLD_EQUIVOCATION",raw=fork2,ss=both(fork2))
+                  wrong_config=canonical(dict(record,signers="0"*64))
+                  add("wrong_signer_config","HOLD_CHECKPOINT_SCOPE",cp=wrong_config,wss=witness(wrong_config),pin=digest(wrong_config))
+                  add("artifact_changed","HOLD_ARTIFACT_HASH",artifacts=dict(blobs,helper=bytes([blobs["helper"][0]^1])+blobs["helper"][1:]))
+                  passed=0
+                  for name,want,raw,ss,cp,wkeys,wss,wa,pin,ch,now,artifacts in cases:
+                      got=consume(raw,artifacts,trusted,ss,anchors,cp,wkeys,wss,wa,pin,ch,now,exe)
+                      ok=got==want
+                      passed+=int(ok)
+                      print("CHECKPOINT_BINDING_CASE "+name+" expected="+str(ok)+" result="+got,flush=True)
+                  print(f"CHECKPOINT_BINDING_BOUNDARY passed={passed} total={len(cases)} production=BLOCKED",flush=True)
+                  if len(cases)!=16 or passed!=len(cases):
+                      raise SystemExit("CHECKPOINT_BINDING_BOUNDARY_FAILED")
+                  # Explicit limitation: if the external pin and challenge are also stale,
+                  # an authentic old checkpoint and candidate can still be accepted.
+                  got=consume(old,blobs,trusted,sig_old,anchors,old_checkpoint,witness_keys,witness(old_checkpoint),witness_anchors,digest(old_checkpoint),challenge,1030,exe)
+                  print("CHECKPOINT_LIMITATION stale_external_pin_accept="+str(got=="PASS_SYNTHETIC_ONLY"),flush=True)
+                  if got!="PASS_SYNTHETIC_ONLY":raise SystemExit("CHECKPOINT_LIMITATION_UNEXPECTED")
+          
+          if __name__=="__main__":
+              main()
+          '@
+          try {
+              [IO.File]::WriteAllText($fixture,$source,[Text.UTF8Encoding]::new($false))
+              & python -I $fixture
+              if($LASTEXITCODE -ne 0){throw 'CHECKPOINT_BINDING_BOUNDARY_FAILED'}
+          } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
