@@ -4549,12 +4549,12 @@ jobs:
               if($LASTEXITCODE -ne 0){throw 'D2_JOB_BOUNDARY_FAILED'}
           } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
 
-      - name: RV20-D3 creation-time Job Object and isolated TLS
+      - name: RV20-D3-R1 creation-time Job Object and isolated TLS
         if: ${{ !cancelled() }}
         shell: powershell
         run: |
           $ErrorActionPreference='Stop'
-          $fixture=Join-Path $env:RUNNER_TEMP 'rv20d3-generic-fixture.py'
+          $fixture=Join-Path $env:RUNNER_TEMP 'rv20d3-r1-generic-fixture.py'
           $source=@'
           """Synthetic isolated TLS harness under a creation-time Windows Job Object. No production authorization."""
           import ctypes as c
@@ -4690,6 +4690,10 @@ jobs:
                   value=os.environ.get(name)
                   if value:env[name]=value
               env["COMSPEC"]=str(system/"cmd.exe")
+              # Fixed system module path; do not import caller-provided module locations.
+              ps=system/"WindowsPowerShell"/"v1.0"
+              env["PSModulePath"]=str(ps/"Modules")
+              env["PSModuleAnalysisCachePath"]=str(work/"ModuleAnalysisCache")
               return env
           def spawn(job,script,work,invalid=False):
               size=c.c_size_t()
@@ -4728,7 +4732,34 @@ jobs:
                               print("D3_CLEANUP rootNotExited=True",flush=True)
                   close(pi.hThread);close(pi.hProcess)
               if child:close(child)
-              close(job)
+              try:
+                  if stats(job)[1]!=0:
+                      checked(terminate(job,93))
+                      if not drain(job):print("D3_CLEANUP jobNotDrained=True",flush=True)
+              finally:close(job)
+          def log_summary(work):
+              # Only fixed, non-secret diagnostic fields from the synthetic fixture.
+              log=work/"result.log"
+              if not log.is_file():
+                  print("D3_R1_LOG present=False",flush=True)
+                  return []
+              size=log.stat().st_size
+              if size>65536:
+                  print("D3_R1_LOG overCap=True",flush=True)
+                  return []
+              lines=log.read_text(encoding="utf-8",errors="replace").splitlines()
+              labels={"valid","bad_json","untrusted","wrong_name","tampered","wrong_hash","oversize","stall","wrong_image","wrong_cert"}
+              for line in lines:
+                  words=line.split()
+                  if not words:continue
+                  if words[0] in ("PASS_D1","FAIL_D1","RV20_CHILD_ERROR","RV20_CHILD_FAILURE") and len(words)>1 and words[1] in labels:
+                      print("D3_R1_STAGE "+words[0]+" "+words[1],flush=True)
+                  elif line=="D1_SIGNATURE_GATE localObservation=True independentPin=False":
+                      print("D3_R1_STAGE signatureGate=True",flush=True)
+                  elif words[0]=="SIGNATURE_STAGES":
+                      print("D3_R1_STAGE signatureProbeReported=True",flush=True)
+              print(f"D3_R1_LOG present=True bytes={size} lines={len(lines)}",flush=True)
+              return lines
           def run_case(case,work):
               job=new_job();pi=None;child=None
               try:
@@ -4753,13 +4784,17 @@ jobs:
                       if state!=WAIT_OBJECT_0:
                           print("D3_OBS tls deadlineExceeded=True",flush=True)
                           checked(terminate(job,90))
+                          root_ended=wait(pi.hProcess,5000)==WAIT_OBJECT_0
+                          drained=drain(job)
+                          print(f"D3_R1_TIMEOUT rootExited={root_ended} drained={drained} active={stats(job)[1]}",flush=True)
+                          log_summary(work)
                           return False
                       code=finish(pi)
                       close(pi.hThread);close(pi.hProcess);pi=None
                       drained=drain(job)
                       log=work/"result.log"
                       if not log.is_file() or log.stat().st_size>65536:return False
-                      lines=log.read_text(encoding="utf-8").splitlines()
+                      lines=log_summary(work)
                       expected={"valid","bad_json","untrusted","wrong_name","tampered","wrong_hash","oversize","stall","wrong_image","wrong_cert"}
                       observed=[line.split()[1] for line in lines if line.startswith("PASS_D1 ") and len(line.split())>=2]
                       exact=len(observed)==10 and set(observed)==expected and lines.count("D1_INTEGRATION passed=10 total=10")==1 and not any(l.startswith("FAIL_D1 ") for l in lines)
