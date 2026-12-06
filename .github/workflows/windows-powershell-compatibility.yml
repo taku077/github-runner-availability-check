@@ -3206,7 +3206,7 @@ jobs:
           
           # New environment only; do not change parent process or OS settings.
           def child_environment(source, workdir):
-              root = source.get("SystemRoot")
+              root = source.get("SYSTEMROOT")
               if not isinstance(root, str) or not pathlib.Path(root).is_absolute():
                   raise ValueError("SYSTEM_ROOT")
               return {"SystemRoot": root, "WINDIR": root, "TEMP": str(workdir), "TMP": str(workdir)}
