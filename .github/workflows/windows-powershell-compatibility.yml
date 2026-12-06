@@ -4342,3 +4342,209 @@ jobs:
               & python -I $fixture
               if($LASTEXITCODE -ne 0){throw 'D1_INTEGRATION_FAILED'}
           } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
+
+      - name: RV20-D2 isolated Job Object lifecycle
+        if: ${{ !cancelled() }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $fixture=Join-Path $env:RUNNER_TEMP 'rv20d2-generic-fixture.py'
+          $source=@'
+          """Windows native Job Object test with harmless local synthetic workers.
+          No real credentials, network communication, target PC changes or production use.
+          The cooperative worker joins its job before creating a child. This is not an
+          atomic assignment mechanism for an arbitrary untrusted executable.
+          """
+          import ctypes as c
+          from ctypes import wintypes as w
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          
+          k=c.WinDLL("kernel32",use_last_error=True)
+          def api(name,result,*args):
+              fn=getattr(k,name);fn.restype=result;fn.argtypes=args
+              return fn
+          class BasicLimit(c.Structure):
+              _fields_=[("PerProcessUserTimeLimit",c.c_longlong),
+                        ("PerJobUserTimeLimit",c.c_longlong),
+                        ("LimitFlags",w.DWORD),
+                        ("MinimumWorkingSetSize",c.c_size_t),
+                        ("MaximumWorkingSetSize",c.c_size_t),
+                        ("ActiveProcessLimit",w.DWORD),
+                        ("Affinity",c.c_size_t),
+                        ("PriorityClass",w.DWORD),
+                        ("SchedulingClass",w.DWORD)]
+          class IoCounters(c.Structure):
+              _fields_=[(name,c.c_ulonglong) for name in
+                        ("ReadOperationCount","WriteOperationCount","OtherOperationCount",
+                         "ReadTransferCount","WriteTransferCount","OtherTransferCount")]
+          class ExtendedLimit(c.Structure):
+              _fields_=[("BasicLimitInformation",BasicLimit),("IoInfo",IoCounters),
+                        ("ProcessMemoryLimit",c.c_size_t),("JobMemoryLimit",c.c_size_t),
+                        ("PeakProcessMemoryUsed",c.c_size_t),("PeakJobMemoryUsed",c.c_size_t)]
+          create=api("CreateJobObjectW",w.HANDLE,w.LPVOID,w.LPCWSTR)
+          set_info=api("SetInformationJobObject",w.BOOL,w.HANDLE,c.c_int,w.LPVOID,w.DWORD)
+          query=api("QueryInformationJobObject",w.BOOL,w.HANDLE,c.c_int,w.LPVOID,w.DWORD,c.POINTER(w.DWORD))
+          assign=api("AssignProcessToJobObject",w.BOOL,w.HANDLE,w.HANDLE)
+          current=api("GetCurrentProcess",w.HANDLE)
+          isin=api("IsProcessInJob",w.BOOL,w.HANDLE,w.HANDLE,c.POINTER(w.BOOL))
+          get_flags=api("GetHandleInformation",w.BOOL,w.HANDLE,c.POINTER(w.DWORD))
+          open_process=api("OpenProcess",w.HANDLE,w.DWORD,w.BOOL,w.DWORD)
+          wait=api("WaitForSingleObject",w.DWORD,w.HANDLE,w.DWORD)
+          close=api("CloseHandle",w.BOOL,w.HANDLE)
+          KILL_ON_CLOSE=0x2000
+          BREAKAWAY=0x0800|0x1000
+          SYNCHRONIZE=0x00100000
+          QUERY_LIMITED=0x1000
+          WAIT_OBJECT_0=0
+          WAIT_TIMEOUT=258
+          
+          def checked(value):
+              if not value: raise c.WinError(c.get_last_error())
+          def in_job(process,job):
+              b=w.BOOL()
+              checked(isin(process,job,c.byref(b)))
+              return bool(b.value)
+          def proc_handle(pid):
+              h=open_process(SYNCHRONIZE|QUERY_LIMITED,False,pid)
+              checked(h)
+              return h
+          def local_env(work):
+              root=os.environ.get("SystemRoot")
+              if not root or not pathlib.Path(root).is_absolute():
+                  raise ValueError("SYSTEMROOT")
+              return {"SYSTEMROOT":root,"WINDIR":root,"TEMP":str(work),"TMP":str(work)}
+          def publish_marker(work,value):
+              temp=work/"ready.tmp"
+              temp.write_text(json.dumps(value),encoding="ascii")
+              temp.replace(work/"ready.json")
+          def worker(work,case):
+              job=create(None,None) # unnamed, default noninheritable handle
+              checked(job)
+              assigned=False
+              try:
+                  limits=ExtendedLimit()
+                  limits.BasicLimitInformation.LimitFlags=KILL_ON_CLOSE
+                  checked(set_info(job,9,c.byref(limits),c.sizeof(limits)))
+                  actual=ExtendedLimit()
+                  checked(query(job,9,c.byref(actual),c.sizeof(actual),None))
+                  flags=w.DWORD()
+                  checked(get_flags(job,c.byref(flags)))
+                  if actual.BasicLimitInformation.LimitFlags!=KILL_ON_CLOSE or flags.value&1:
+                      raise RuntimeError("JOB_POLICY")
+                  if case=="reject_before_join":
+                      publish_marker(work,{"status":"HOLD_PREJOIN","spawned":False})
+                      return
+                  checked(assign(job,current()))
+                  assigned=in_job(current(),job)
+                  if not assigned: raise RuntimeError("JOB_MEMBERSHIP")
+                  # Only spawn after verified membership. No breakaway creation flags.
+                  child=subprocess.Popen([sys.executable,"-I","-c","import time; time.sleep(45)"],
+                                         cwd=work,env=local_env(work),
+                                         stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL,close_fds=True)
+                  ph=proc_handle(child.pid)
+                  try:
+                      if not in_job(ph,job) or wait(ph,0)!=WAIT_TIMEOUT:
+                          raise RuntimeError("CHILD_MEMBERSHIP")
+                      publish_marker(work,{"status":"READY","spawned":True,"pid":child.pid,
+                                           "parentMember":True,"childMember":True,
+                                           "nonInheritable":True,"flags":KILL_ON_CLOSE})
+                      if case=="normal":
+                          deadline=time.monotonic()+10
+                          while time.monotonic()<deadline and not (work/"release").exists():
+                              time.sleep(.02)
+                          if not (work/"release").exists(): raise RuntimeError("RELEASE_TIMEOUT")
+                          os._exit(0)
+                      if case=="abrupt":
+                          time.sleep(30) # controller kills only its own worker
+                          raise RuntimeError("ABRUPT_TIMEOUT")
+                      raise ValueError("CASE")
+                  finally:
+                      close(ph)
+              finally:
+                  # After assignment, closing the last job handle can terminate this worker.
+                  # No child is deliberately detached from this job.
+                  checked(close(job))
+          
+          def supervise(case,work):
+              p=None; h=None; child=None; result=False
+              try:
+                  p=subprocess.Popen([sys.executable,"-I",str(pathlib.Path(__file__).resolve()),
+                                      "--worker",str(work),case],cwd=work,env=local_env(work),
+                                     stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL,close_fds=True)
+                  deadline=time.monotonic()+10
+                  marker=work/"ready.json"
+                  while not marker.is_file() and time.monotonic()<deadline and p.poll() is None:
+                      time.sleep(.02)
+                  if not marker.is_file():
+                      print("D2_UNRESOLVED "+case+" reason=NO_READY",flush=True)
+                      return False
+                  data=json.loads(marker.read_text(encoding="ascii"))
+                  if case=="reject_before_join":
+                      code=p.wait(timeout=5)
+                      result=data=={"status":"HOLD_PREJOIN","spawned":False} and code==0
+                      print("D2_OBS "+case+" spawned=False workerExit="+str(code),flush=True)
+                      return result
+                  if (data.get("status")!="READY" or data.get("spawned") is not True
+                          or data.get("parentMember") is not True or data.get("childMember") is not True
+                          or data.get("nonInheritable") is not True or data.get("flags")!=KILL_ON_CLOSE
+                          or type(data.get("pid")) is not int or data["pid"]<=0):
+                      return False
+                  child=data["pid"]
+                  # Retain an OS process handle across worker exit, not a later PID lookup.
+                  h=proc_handle(child)
+                  alive=wait(h,0)==WAIT_TIMEOUT
+                  if not alive: return False
+                  if case=="normal":
+                      (work/"release").write_text("release",encoding="ascii")
+                  elif case=="abrupt":
+                      p.kill()
+                  else: return False
+                  code=p.wait(timeout=5)
+                  ended=wait(h,5000)==WAIT_OBJECT_0
+                  result=alive and ended and (code==0 if case=="normal" else code!=0)
+                  print("D2_OBS "+case+" parentMember=True childMember=True childAliveBefore="+str(alive)+
+                        " childExitedAfter="+str(ended)+" workerExit="+str(code),flush=True)
+                  return result
+              except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as e:
+                  print("D2_UNRESOLVED "+case+" reason="+type(e).__name__,flush=True)
+                  return False
+              finally:
+                  if p is not None and p.poll() is None:
+                      p.kill()
+                      try:p.wait(timeout=5)
+                      except subprocess.TimeoutExpired:print("D2_CLEANUP workerNotExited=True",flush=True)
+                  if h:
+                      if wait(h,5000)!=WAIT_OBJECT_0:
+                          print("D2_CLEANUP childNotExited=True",flush=True)
+                      close(h)
+          
+          if __name__=="__main__":
+              if len(sys.argv)==4 and sys.argv[1]=="--worker" and sys.argv[3] in ("normal","abrupt","reject_before_join"):
+                  worker(pathlib.Path(sys.argv[2]),sys.argv[3])
+              elif len(sys.argv)==1:
+                  if os.name!="nt" or c.sizeof(c.c_void_p)!=8: raise SystemExit("HOLD_NATIVE")
+                  passed=0
+                  with tempfile.TemporaryDirectory(prefix="d2-job-fixture-") as tmp:
+                      for case in ("normal","abrupt","reject_before_join"):
+                          work=pathlib.Path(tmp)/case;work.mkdir()
+                          ok=supervise(case,work)
+                          passed+=int(ok)
+                          print(("PASS_D2 " if ok else "FAIL_D2 ")+case,flush=True)
+                  print(f"D2_JOB_BOUNDARY passed={passed} total=3",flush=True)
+                  if passed!=3: raise SystemExit("D2_JOB_BOUNDARY_FAILED")
+              else:
+                  raise SystemExit("FIXTURE_ARGUMENT")
+          '@
+          try {
+              [IO.File]::WriteAllText($fixture,$source,[Text.UTF8Encoding]::new($false))
+              & python -I $fixture
+              if($LASTEXITCODE -ne 0){throw 'D2_JOB_BOUNDARY_FAILED'}
+          } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
