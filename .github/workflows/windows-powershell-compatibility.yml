@@ -3762,12 +3762,12 @@ jobs:
               if($LASTEXITCODE -ne 0){throw 'RV20_INTEGRATION_FAILED'}
           } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
 
-      - name: RV20-C-R1 native identity and signature boundary
+      - name: RV20-C-R2 native identity and signature boundary
         if: ${{ !cancelled() }}
         shell: powershell
         run: |
           $ErrorActionPreference='Stop'
-          $fixture=Join-Path $env:RUNNER_TEMP 'rv20c-r1-generic-fixture.py'
+          $fixture=Join-Path $env:RUNNER_TEMP 'rv20c-r2-generic-fixture.py'
           $source=@'
           """Read-only native file identity and isolated synthetic sharing tests, Windows x64.
           No actual credentials, cloud APIs, system file modification or production authorization.
@@ -3854,6 +3854,23 @@ jobs:
                                env=env,cwd=cwd,stdin=subprocess.DEVNULL,capture_output=True,timeout=20)
               if p.returncode or len(p.stdout)>8192 or p.stderr: raise RuntimeError("PS_PROBE_FAILED")
               return json.loads(p.stdout.decode("ascii").strip())
+          def run_arch(exe,env,cwd):
+              # Fixed expression, no profile, no module autoload for JSON conversion.
+              cmd="[Console]::WriteLine([Environment]::Is64BitProcess -and [Environment]::Is64BitOperatingSystem)"
+              p=subprocess.run([str(exe),"-NoProfile","-NonInteractive","-Command",cmd],
+                               env=env,cwd=cwd,stdin=subprocess.DEVNULL,capture_output=True,timeout=20)
+              if p.returncode or p.stderr or len(p.stdout)>64: raise RuntimeError("ARCH_PROBE_FAILED")
+              result=p.stdout.decode("ascii").strip()
+              if result not in ("True","False"): raise RuntimeError("ARCH_OUTPUT")
+              return result=="True"
+          def observed(label,func):
+              # Never label timeout, invalid output or access failure as a pass.
+              try: return func()
+              except subprocess.TimeoutExpired:
+                  print("PROBE_UNRESOLVED "+label+" reason=TIMEOUT",flush=True)
+              except (OSError,RuntimeError,ValueError,TypeError,UnicodeError) as e:
+                  print("PROBE_UNRESOLVED "+label+" reason="+type(e).__name__,flush=True)
+              return None
           def emit(name,ok):
               print(("PASS_NATIVE " if ok else "FAIL_NATIVE ")+name,flush=True)
               return int(bool(ok))
@@ -3873,17 +3890,6 @@ jobs:
           with tempfile.TemporaryDirectory(prefix="native-identity-fixture-") as tmp:
               work=pathlib.Path(tmp)
               env={"SystemRoot":str(root),"WINDIR":str(root),"TEMP":tmp,"TMP":tmp}
-              arch=work/"arch.ps1"
-              arch.write_text("[pscustomobject]@{native64=([Environment]::Is64BitProcess -and [Environment]::Is64BitOperatingSystem)} | ConvertTo-Json -Compress",encoding="ascii")
-              # Compare identical probes with controlled stdin; never inherit the full runner environment.
-              minimal=dict(env)
-              try:
-                  baseline=run_ps(ps64,arch,[],minimal,work)
-                  print("PS_MINIMAL result="+("VALID" if baseline=={"native64":True} else "UNEXPECTED"),flush=True)
-              except subprocess.TimeoutExpired:
-                  print("PS_MINIMAL result=TIMEOUT",flush=True)
-              except (RuntimeError,ValueError,OSError):
-                  print("PS_MINIMAL result=ERROR",flush=True)
               # Fixture-only Windows/PowerShell startup requirements. No tokens or proxy variables.
               for name in ("USERPROFILE","APPDATA","LOCALAPPDATA","PROGRAMDATA","ALLUSERSPROFILE",
                            "PROGRAMFILES","PROGRAMFILES(X86)","PROGRAMW6432","COMMONPROGRAMFILES",
@@ -3895,8 +3901,6 @@ jobs:
               env["PATH"]=os.pathsep.join((str(system),str(root),str(ps64.parent)))
               # Deliberately do not supply caller-controlled PSModulePath.
               print("PS_EXPANDED variableCount="+str(len(env)),flush=True)
-              passed+=emit("native_ps64",run_ps(ps64,arch,[],env,work)=={"native64":True})
-              passed+=emit("reject_ps32",run_ps(ps32,arch,[],env,work)=={"native64":False})
               # Only temporary synthetic files are subjected to write/delete access probes.
               a=work/"a.exe"; b=work/"b.exe"
               a.write_bytes(b"synthetic file identity"); b.write_bytes(a.read_bytes())
@@ -3928,8 +3932,6 @@ jobs:
           }
           [pscustomobject]@{valid=($s.Status -eq 'Valid');certHash=$h;status=[string]$s.Status} | ConvertTo-Json -Compress
           """,encoding="ascii")
-              bad=run_ps(ps64,signature,[renamed],env,work)
-              passed+=emit("reject_unsigned_fixture",bad.get("valid") is False)
               # System executable: read-only handle throughout observation, no write probe.
               h=acquire(curl)
               try:
@@ -3939,15 +3941,26 @@ jobs:
                   other=acquire(curl)
                   try: passed+=emit("native_identity_reopen",same_file(i,identity(other)) and digest(other)==sha)
                   finally: close(other)
-                  sig=run_ps(ps64,signature,[curl],env,work)
-                  cert=sig.get("certHash")
-                  observed_valid=sig.get("valid") is True and pin_match(cert,cert)
+                  # Keep same handle across the signature attempt. Failure does not
+                  # prevent other observations, but cannot satisfy a signature criterion.
+                  sig=observed("native_signature",lambda: run_ps(ps64,signature,[curl],env,work))
+                  cert=sig.get("certHash") if type(sig) is dict else None
+                  observed_valid=type(sig) is dict and sig.get("valid") is True and pin_match(cert,cert)
                   passed+=emit("native_signature_os_valid",observed_valid)
                   passed+=emit("reject_wrong_cert_pin",observed_valid and not pin_match("0"*64,cert))
-                  passed+=emit("native_unchanged_after_signature",identity(h)==i and digest(h)==sha)
-                  print("SIGNATURE_OBSERVATION status="+str(sig.get("status"))+
-                        " independentPin=False productionAuthorized=False",flush=True)
+                  unchanged=identity(h)==i and digest(h)==sha
+                  passed+=emit("native_unchanged_after_signature",type(sig) is dict and unchanged)
+                  print("SIGNATURE_OBSERVATION status="+str(sig.get("status") if type(sig) is dict else "UNKNOWN")+
+                        " handleUnchanged="+str(unchanged)+" independentPin=False productionAuthorized=False",flush=True)
               finally: close(h)
+              bad=observed("unsigned_signature",lambda: run_ps(ps64,signature,[renamed],env,work))
+              passed+=emit("reject_unsigned_fixture",type(bad) is dict and bad.get("valid") is False)
+              # Original architecture acceptance retained; change only probe representation.
+              # A missing result must not be confused with a 32-bit False.
+              arch64=observed("native_ps64",lambda: run_arch(ps64,env,work))
+              passed+=emit("native_ps64",arch64 is True)
+              arch32=observed("reject_ps32",lambda: run_arch(ps32,env,work))
+              passed+=emit("reject_ps32",arch32 is False)
           print(f"NATIVE_BOUNDARY passed={passed} total=15",flush=True)
           if passed!=15: raise SystemExit("NATIVE_BOUNDARY_FAILED")
           '@
