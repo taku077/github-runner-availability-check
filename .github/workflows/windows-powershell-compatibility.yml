@@ -5785,7 +5785,7 @@ jobs:
               & python -I $fixture
               if($LASTEXITCODE -ne 0){throw 'TLS_PIPE_BUDGET_FAILED'}
           } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
-      - name: RV22-D3D1R2 generic outer Job scope diagnostics
+      - name: RV22-D3D1R3 generic console creation comparison
         if: always()
         shell: powershell
         run: |
@@ -5883,7 +5883,10 @@ jobs:
           terminate_process=api("TerminateProcess",w.BOOL,w.HANDLE,w.UINT)
           exit_code=api("GetExitCodeProcess",w.BOOL,w.HANDLE,c.POINTER(w.DWORD))
           JOB_LIST=0x0002000D
-          CREATE_FLAGS=0x00080000|0x00000004|0x00000400|0x08000000
+          # Compare console creation only; suspended creation and atomic Job assignment stay unchanged.
+          NO_WINDOW_FLAGS=0x00080000|0x00000004|0x00000400|0x08000000
+          DETACHED_FLAGS=0x00080000|0x00000004|0x00000400|0x00000008
+          CREATE_FLAGS=DETACHED_FLAGS
           
           def new_job():
               job=create(None,None)
@@ -5925,7 +5928,7 @@ jobs:
               checked(create_pipe(c.byref(a),c.byref(b),c.byref(sa),4096))
               return a.value,b.value
           
-          def launch(job,work,code,handles):
+          def launch(job,work,code,handles,flags=DETACHED_FLAGS):
               size=c.c_size_t()
               init_attr(None,2,0,c.byref(size))
               if not 0<size.value<=65536:raise RuntimeError("ATTR_SIZE")
@@ -5945,7 +5948,7 @@ jobs:
                   env={"SYSTEMROOT":root,"WINDIR":root,"TEMP":str(work),"TMP":str(work)}
                   block=c.create_unicode_buffer("\0".join(k+"="+v for k,v in sorted(env.items()))+"\0\0")
                   pi=ProcessInfo()
-                  checked(create_process(sys.executable,cmd,None,None,True,CREATE_FLAGS,block,str(work),c.byref(si),c.byref(pi)))
+                  checked(create_process(sys.executable,cmd,None,None,True,flags,block,str(work),c.byref(si),c.byref(pi)))
                   return pi
               finally:delete_attr(storage)
           
@@ -6015,8 +6018,9 @@ jobs:
           def scope(job,pi):
               return in_job(pi.hProcess,job) and wait(pi.hProcess,0)==WAIT_TIMEOUT and stats(job)[1]==1
           
-          def worker(work,mode):
+          def worker(work,mode,flags):
               mark(work,"boot","ready")
+              mark(work,"worker_pid",str(os.getpid()))
               if mode=="startup_stall":
                   time.sleep(30)
                   raise RuntimeError("UNEXPECTED_WAKE")
@@ -6025,7 +6029,7 @@ jobs:
                   writers,readers=prepared_pipes(owned)
                   code=("import os,msvcrt\nmsvcrt.setmode(1,os.O_BINARY)\nos.write(1,b'X')\n"
                         if mode=="normal" else "import time\ntime.sleep(30)\n")
-                  pi=launch(job,work,code,writers)
+                  pi=launch(job,work,code,writers,flags)
                   if not scope(job,pi):raise RuntimeError("INNER_SCOPE")
                   close_writers(owned,writers)
                   mark(work,"child",str(pi.dwProcessId))
@@ -6052,6 +6056,31 @@ jobs:
           class DiagnosticPidList(c.Structure):
               _fields_=[("assigned",w.DWORD),("listed",w.DWORD),("ids",c.c_size_t*8)]
           
+          def job_ids(job):
+              v=DiagnosticPidList()
+              checked(query(job,3,c.byref(v),c.sizeof(v),None))
+              if v.listed>8 or v.assigned!=v.listed:raise RuntimeError("PID_LIST_INCOMPLETE")
+              ids=set(v.ids[:v.listed])
+              if len(ids)!=v.listed or 0 in ids:raise RuntimeError("PID_LIST_INVALID")
+              return ids
+          
+          def classify_extra(job,expected):
+              # Never disclose paths or identifiers; query only actual members of this fixture Job.
+              ids=job_ids(job)
+              labels=[]
+              system=pathlib.Path(os.environ["SystemRoot"])/"System32"
+              for pid in sorted(ids-expected):
+                  h=proc_handle(pid)
+                  try:
+                      if not in_job(h,job) or wait(h,0)!=WAIT_TIMEOUT:
+                          labels.append("UNSTABLE")
+                      elif image_is(h,sys.executable):labels.append("PYTHON_IMAGE")
+                      elif image_is(h,system/"conhost.exe"):labels.append("SYSTEM_CONHOST_PATH")
+                      elif image_is(h,system/"OpenConsole.exe"):labels.append("SYSTEM_OPENCONSOLE_PATH")
+                      else:labels.append("OTHER_IMAGE")
+                  finally:close(h)
+              return ",".join(labels) if labels else "NONE"
+          
           def pid_observation(job,root_pid,child_pid):
               value=DiagnosticPidList()
               if not query(job,3,c.byref(value),c.sizeof(value),None):
@@ -6062,7 +6091,7 @@ jobs:
                       +" root="+str(root_pid in ids)+" child="+str(child_pid in ids)
                       +" exact="+str(ids=={root_pid,child_pid}))
           
-          def supervise(work,mode):
+          def supervise(work,mode,flags=DETACHED_FLAGS):
               work.mkdir()
               job=new_job();owned=[];pi=None;child=None
               # Deadline starts before process creation; no reset on the worker's progress.
@@ -6070,9 +6099,9 @@ jobs:
               try:
                   writers,readers=prepared_pipes(owned)
                   script=str(pathlib.Path(__file__).resolve())
-                  code=("import runpy,sys\nsys.argv="+repr([script,"--worker",str(work),mode])+
+                  code=("import runpy,sys\nsys.argv="+repr([script,"--worker",str(work),mode,str(flags)])+
                         "\nrunpy.run_path("+repr(script)+",run_name='__main__')\n")
-                  pi=launch(job,work,code,writers)
+                  pi=launch(job,work,code,writers,flags)
                   if not scope(job,pi) or not image_is(pi.hProcess,sys.executable):raise RuntimeError("OUTER_SCOPE")
                   close_writers(owned,writers)
                   if time.monotonic()>=until:raise RuntimeError("PRE_RESUME_DEADLINE")
@@ -6092,10 +6121,15 @@ jobs:
                               image=image_is(child,sys.executable)
                               suspended_live=wait(child,0)==WAIT_TIMEOUT
                               total,active=stats(job)
+                              expected={pi.dwProcessId,int(pid)}
+                              actual=job_ids(job)
+                              worker_identity=small_marker(work,"worker_pid",10)==str(pi.dwProcessId)
+                              print("OUTER_EXTRA "+mode+" kind="+classify_extra(job,expected)
+                                    +" workerRoot="+str(worker_identity),flush=True)
                               print("OUTER_SCOPE_DIAG "+mode+" member="+str(member)+" image="+str(image)
                                     +" live="+str(suspended_live)+" total="+str(total)+" active="+str(active)
                                     +" pidlist="+pid_observation(job,pi.dwProcessId,int(pid)),flush=True)
-                              if not (member and image and suspended_live and active==2):
+                              if not (member and image and suspended_live and active==2 and actual==expected and worker_identity):
                                   print("OUTER_CHILD_SCOPE "+mode,flush=True)
                                   return False
                               acknowledged=True
@@ -6111,19 +6145,24 @@ jobs:
                   # Independent observer: the worker cannot reset this deadline.
                   boot=small_marker(work,"boot",5)=="ready"
                   live=wait(pi.hProcess,0)==WAIT_TIMEOUT and in_job(pi.hProcess,job)
+                  worker_identity=small_marker(work,"worker_pid",10)==str(pi.dwProcessId)
                   if mode=="blocking_read":
                       scoped=(acknowledged and child is not None and in_job(child,job)
                           and wait(child,0)==WAIT_TIMEOUT and stats(job)[1]==2
+                          and job_ids(job)=={pi.dwProcessId,int(small_marker(work,"child",10))}
                           and small_marker(work,"read_enter",3)=="yes"
                           and not (work/"read_return").exists())
                   elif mode=="startup_stall":
-                      scoped=(child is None and stats(job)[1]==1 and not (work/"child").exists())
+                      print("OUTER_STARTUP_EXTRA kind="+classify_extra(job,{pi.dwProcessId})
+                            +" workerRoot="+str(worker_identity)+" active="+str(stats(job)[1]),flush=True)
+                      scoped=(child is None and stats(job)[1]==1 and job_ids(job)=={pi.dwProcessId}
+                          and not (work/"child").exists())
                   else:scoped=False
                   checked(terminate(job,90))
                   settled=settle(job,pi,readers,time.monotonic()+5,True)
                   root_ok=settled and get_code(pi.hProcess)==90
                   child_ok=(child is None or (wait(child,0)==WAIT_OBJECT_0 and get_code(child)==90))
-                  return mode!="normal" and boot and live and scoped and root_ok and child_ok
+                  return mode!="normal" and boot and live and worker_identity and scoped and root_ok and child_ok
               finally:
                   # No retry or next case if this fixture's cleanup cannot be established.
                   cleanup_ok=True
@@ -6152,16 +6191,19 @@ jobs:
               results=[]
               with tempfile.TemporaryDirectory(prefix="outer-job-watchdog-") as td:
                   root=pathlib.Path(td)
+                  # Historical flags are a comparative observation only, not a pass substitute.
+                  observed=supervise(root/"comparison_no_window","normal",NO_WINDOW_FLAGS)
+                  print("OUTER_FLAG_COMPARISON no_window_accept="+str(observed),flush=True)
                   for mode in ("normal","blocking_read","startup_stall"):
-                      ok=supervise(root/mode,mode)
+                      ok=supervise(root/mode,mode,DETACHED_FLAGS)
                       results.append(bool(ok))
                       print(("PASS " if ok else "FAIL ")+"watchdog_"+mode,flush=True)
               print("OUTER_WATCHDOG passed="+str(sum(results))+" total="+str(len(results)),flush=True)
               if len(results)!=3 or not all(results):raise SystemExit(1)
           
           if __name__=="__main__":
-              if len(sys.argv)==4 and sys.argv[1]=="--worker" and sys.argv[3] in ("normal","blocking_read","startup_stall"):
-                  worker(pathlib.Path(sys.argv[2]),sys.argv[3])
+              if len(sys.argv)==5 and sys.argv[1]=="--worker" and sys.argv[3] in ("normal","blocking_read","startup_stall") and sys.argv[4] in (str(NO_WINDOW_FLAGS),str(DETACHED_FLAGS)):
+                  worker(pathlib.Path(sys.argv[2]),sys.argv[3],int(sys.argv[4]))
               elif len(sys.argv)==1:
                   watchdog_main()
               else:
