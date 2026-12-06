@@ -3350,3 +3350,294 @@ jobs:
               print(f"TLS_BOUNDARY passed={tls_passed} total=3", flush=True)
               if tls_passed != 3:
                   raise SystemExit("TLS_BOUNDARY_FAILED")
+      - name: Validate offline GET plan and scoped response profile
+        if: ${{ !cancelled() }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          function Test-StrictJsonText([string]$Text,[bool]$AllowAnnotations=$false) {
+              $ErrorActionPreference='Stop'
+              $state=@{pos=0; nodes=0}
+              function Reject([string]$code) { throw [System.FormatException]::new($code) }
+              function Peek { if ($state.pos -ge $Text.Length) { return '' }; return [string]$Text[$state.pos] }
+              function Skip {
+                  while ($state.pos -lt $Text.Length -and @(32,9,10,13) -contains [int][char]$Text[$state.pos]) { $state.pos++ }
+              }
+              function Take([string]$expected) {
+                  Skip
+                  if ((Peek) -cne $expected) { Reject 'SYNTAX' }
+                  $state.pos++
+              }
+              $timeout=[TimeSpan]::FromMilliseconds(200)
+              $quoted=[regex]::new('\G"(?:[^"\\\x00-\x1F]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"',[System.Text.RegularExpressions.RegexOptions]::CultureInvariant,$timeout)
+              $number=[regex]::new('\G-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?',[System.Text.RegularExpressions.RegexOptions]::CultureInvariant,$timeout)
+              function ReadString {
+                  Skip
+                  $m=$quoted.Match($Text,$state.pos)
+                  if (-not $m.Success) { Reject 'STRING' }
+                  $state.pos += $m.Length
+                  $s=$m.Value.Substring(1,$m.Length-2)
+                  $out=[System.Text.StringBuilder]::new()
+                  for ($i=0;$i -lt $s.Length;$i++) {
+                      $ch=$s[$i]
+                      if ($ch -eq [char]92) {
+                          $i++
+                          switch -CaseSensitive ([string]$s[$i]) {
+                              'u' { $ch=[char][Convert]::ToInt32($s.Substring($i+1,4),16); $i+=4 }
+                              'b' { $ch=[char]8 }
+                              'f' { $ch=[char]12 }
+                              'n' { $ch=[char]10 }
+                              'r' { $ch=[char]13 }
+                              't' { $ch=[char]9 }
+                              default { $ch=$s[$i] }
+                          }
+                      }
+                      [void]$out.Append($ch)
+                  }
+                  $decoded=$out.ToString()
+                  for ($j=0;$j -lt $decoded.Length;$j++) {
+                      if ([char]::IsHighSurrogate($decoded[$j])) {
+                          if ($j+1 -ge $decoded.Length -or -not [char]::IsLowSurrogate($decoded[$j+1])) { Reject 'UNICODE' }
+                          $j++
+                      } elseif ([char]::IsLowSurrogate($decoded[$j])) { Reject 'UNICODE' }
+                  }
+                  return $decoded
+              }
+              function ReadValue([int]$depth,[string]$path) {
+                  if ($depth -gt 32) { Reject 'DEPTH' }
+                  $state.nodes++
+                  if ($state.nodes -gt 8192) { Reject 'NODES' }
+                  Skip
+                  $ch=Peek
+                  if ($ch -ceq '{') {
+                      Take '{'
+                      $keys=[System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                      Skip
+                      if ((Peek) -ceq '}') { Take '}'; return }
+                      while ($true) {
+                          $key=ReadString
+                          if ($key -cnotmatch '\A[A-Za-z_][A-Za-z0-9_]{0,127}\z') {
+                              if (-not ($AllowAnnotations -and $path -ceq '/result/annotations' -and $key -cin @('workers/message','workers/tag','workers/triggered_by'))) { Reject 'KEY_PROFILE' }
+                          }
+                          if (-not $keys.Add($key)) { Reject 'DUPLICATE_KEY' }
+                          Take ':'
+                          ReadValue ($depth+1) ($path+'/'+$key)
+                          Skip
+                          if ((Peek) -ceq '}') { Take '}'; return }
+                          Take ','
+                      }
+                  }
+                  if ($ch -ceq '[') {
+                      Take '['
+                      Skip
+                      if ((Peek) -ceq ']') { Take ']'; return }
+                      while ($true) {
+                          ReadValue ($depth+1) ($path+'/[]')
+                          Skip
+                          if ((Peek) -ceq ']') { Take ']'; return }
+                          Take ','
+                      }
+                  }
+                  if ($ch -ceq '"') { $null=ReadString; return }
+                  foreach ($literal in @('true','false','null')) {
+                      if ($Text.Length-$state.pos -ge $literal.Length -and [string]::CompareOrdinal($Text,$state.pos,$literal,0,$literal.Length) -eq 0) {
+                          $state.pos += $literal.Length
+                          return
+                      }
+                  }
+                  $m=$number.Match($Text,$state.pos)
+                  if (-not $m.Success) { Reject 'SYNTAX' }
+                  $n=$m.Value
+                  $state.pos += $m.Length
+                  # Conservative numeric profile: no exponent; 15 digits for decimals.
+                  if ($n -cmatch '[eE]' -or ($n.Contains('.') -and ($n -replace '[^0-9]','').Length -gt 15) -or ($n -replace '[^0-9]','').Length -gt 16) { Reject 'NUMBER_PROFILE' }
+                  $v=[decimal]0
+                  if (-not [decimal]::TryParse($n,[Globalization.NumberStyles]::AllowLeadingSign -bor [Globalization.NumberStyles]::AllowDecimalPoint,[Globalization.CultureInfo]::InvariantCulture,[ref]$v) -or [Math]::Abs($v) -gt [decimal]9007199254740991) { Reject 'NUMBER_PROFILE' }
+              }
+              try {
+                  $utf8=[System.Text.UTF8Encoding]::new($false,$true)
+                  if ($Text.Length -gt 65536 -or $utf8.GetByteCount($Text) -gt 65536) { Reject 'SIZE' }
+                  Skip
+                  if ((Peek) -cne '{' -and (Peek) -cne '[') { Reject 'ROOT' }
+                  ReadValue 1 ''
+                  Skip
+                  if ($state.pos -ne $Text.Length) { Reject 'TRAILING' }
+                  return [pscustomobject]@{status='PASS_PROFILE_ONLY'}
+              } catch [System.FormatException] {
+                  return [pscustomobject]@{status='HOLD';reason=$_.Exception.Message}
+              } catch {
+                  return [pscustomobject]@{status='ERROR'}
+              }
+          }
+          
+          function New-OfflineReadPlan($Account,$Route,$Page=0){
+              if($Account -isnot [string] -or $Account -cnotmatch '\A[a-fA-F0-9]{32}\z'){throw 'ACCOUNT_PROFILE'}
+              if($Route -isnot [string] -or $Page -isnot [int]){throw 'ROUTE_PROFILE'}
+              $base='https://service.invalid/client/v4/accounts/'+$Account.ToLowerInvariant()
+              $worker='sample-worker'
+              $old='00000000-0000-4000-8000-000000000000'
+              $legacy=$base+'/workers/scripts/'+$worker
+              $role='read'
+              if($Route -cne 'namespaces' -and $Page -ne 0){throw 'PAGE_PROFILE'}
+              switch -CaseSensitive ($Route){
+                  'deployments' {$url=$legacy+'/deployments'}
+                  'latest' {$url=$legacy+'/versions?per_page=1'}
+                  'subdomain' {$url=$legacy+'/subdomain'}
+                  'schedules' {$url=$legacy+'/schedules'}
+                  'domains' {$url=$base+'/workers/domains?service='+$worker}
+                  'namespaces' {
+                      if($Page -lt 1 -or $Page -gt 10){throw 'PAGE_PROFILE'}
+                      $url=$base+'/workers/durable_objects/namespaces?per_page=50&page='+$Page.ToString([Globalization.CultureInfo]::InvariantCulture)
+                  }
+                  'settings' {$url=$legacy+'/settings'}
+                  'script_settings' {$url=$legacy+'/script-settings'}
+                  'token_verify' {$url=$base+'/tokens/verify';$role='editor_verify_only'}
+                  'old_version' {$url=$base+'/workers/workers/'+$worker+'/versions/'+$old+'?include=modules';$role='read_permission_review'}
+                  default {throw 'ROUTE_PROFILE'}
+              }
+              # Fixed argument plan only. No execution or secret parameter exists.
+              $argsText='--disable --silent --show-error --http1.1 --request GET --noproxy "*" --proto =https --tlsv1.2 --max-time 20 --connect-timeout 5 --max-filesize 65536 --include --output - --header @- '+$url
+              return [pscustomobject]@{status='PLAN_ONLY';method='GET';url=$url;role=$role;arguments=$argsText;bodyCap=65536;stdoutCap=81920;stderrCap=8192;production='BLOCKED'}
+          }
+          function Convert-OfflineCapturedResponse([byte[]]$Capture,[int]$ExitCode,[long]$ErrorBytes,$Route){
+              if($Route -isnot [string] -or $Route -cnotin @('deployments','latest','subdomain','schedules','domains','namespaces','settings','script_settings','token_verify','old_version')){return [pscustomobject]@{status='HOLD';reason='ROUTE_PROFILE'}}
+              # Keep strict RV15 framing profile; no normalization before header checks.
+              if($ExitCode -ne 0 -or $ErrorBytes -ne 0){return [pscustomobject]@{status='HOLD';reason='PROCESS_RESULT'}}
+              if($null -eq $Capture -or $Capture.Length -gt 81920){return [pscustomobject]@{status='HOLD';reason='CAPTURE_SIZE'}}
+              $end=-1
+              for($i=0;$i -lt [Math]::Min(16381,$Capture.Length-3);$i++){
+                  if($Capture[$i] -eq 13 -and $Capture[$i+1] -eq 10 -and $Capture[$i+2] -eq 13 -and $Capture[$i+3] -eq 10){$end=$i;break}
+              }
+              if($end -lt 0){return [pscustomobject]@{status='HOLD';reason='HEADER_BOUNDARY'}}
+              for($i=0;$i -lt $end;$i++){if($Capture[$i] -gt 126 -or ($Capture[$i] -lt 32 -and $Capture[$i] -notin @(9,10,13))){return [pscustomobject]@{status='HOLD';reason='HEADER_CHAR'}}}
+              $crlf=[string][char]13+[char]10
+              $lines=[Text.Encoding]::ASCII.GetString($Capture,0,$end).Split([string[]]@($crlf),[StringSplitOptions]::None)
+              if($lines[0] -cnotmatch '\AHTTP/1\.[01] 200(?: [ -~]*)?\z'){return [pscustomobject]@{status='HOLD';reason='HTTP_STATUS'}}
+              $map=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+              for($i=1;$i -lt $lines.Length;$i++){
+                  if($lines[$i] -cnotmatch '\A([!#$%&*+.^_a-zA-Z0-9|~-]+):[ \t]*([ -~\t]*)\z'){return [pscustomobject]@{status='HOLD';reason='HEADER_SYNTAX'}}
+                  $name=$Matches[1];$value=$Matches[2].Trim()
+                  if($map.ContainsKey($name)){return [pscustomobject]@{status='HOLD';reason='DUPLICATE_HEADER'}}
+                  $map.Add($name,$value)
+              }
+              if($map.ContainsKey('Transfer-Encoding') -or $map.ContainsKey('Content-Encoding')){return [pscustomobject]@{status='HOLD';reason='ENCODING'}}
+              if(-not $map.ContainsKey('Content-Type') -or $map['Content-Type'] -notmatch '\Aapplication/json(?:[ \t]*;[ \t]*charset=utf-8)?\z'){return [pscustomobject]@{status='HOLD';reason='MEDIA'}}
+              if(-not $map.ContainsKey('Content-Length') -or $map['Content-Length'] -cnotmatch '\A[0-9]{1,5}\z'){return [pscustomobject]@{status='HOLD';reason='LENGTH'}}
+              $n=[int]$map['Content-Length'];$offset=$end+4
+              if($n -lt 1 -or $n -gt 65536 -or $Capture.Length-$offset -ne $n){return [pscustomobject]@{status='HOLD';reason='SIZE'}}
+              if($n -ge 3 -and $Capture[$offset] -eq 239 -and $Capture[$offset+1] -eq 187 -and $Capture[$offset+2] -eq 191){return [pscustomobject]@{status='HOLD';reason='BOM'}}
+              try{$body=[Text.UTF8Encoding]::new($false,$true).GetString($Capture,$offset,$n)}catch{return [pscustomobject]@{status='HOLD';reason='UTF8'}}
+              $profile=Test-StrictJsonText $body ($Route -cin @('old_version','script_settings'))
+              if($profile.status -ceq 'ERROR'){return [pscustomobject]@{status='ERROR';reason='RAW_PROFILE_ERROR'}}
+              if($profile.status -cne 'PASS_PROFILE_ONLY'){return [pscustomobject]@{status='HOLD';reason='RAW_PROFILE'}}
+              try{$parsed=ConvertFrom-Json -InputObject $body}catch{return [pscustomobject]@{status='ERROR';reason='JSON_CONVERSION'}}
+              if(-not $body.TrimStart([char[]]@(32,9,10,13)).StartsWith('{',[StringComparison]::Ordinal) -or $parsed -isnot [pscustomobject]){return [pscustomobject]@{status='HOLD';reason='ROOT'}}
+              foreach($name in @('success','errors','messages','result')){if($parsed.PSObject.Properties.Name -cnotcontains $name){return [pscustomobject]@{status='HOLD';reason='ENVELOPE_CASE'}}}
+              if($parsed.success -isnot [bool] -or -not $parsed.success -or $parsed.errors -isnot [array] -or $parsed.errors.Length -ne 0 -or $parsed.messages -isnot [array] -or $parsed.messages.Length -ne 0 -or $parsed.PSObject.Properties.Name -cnotcontains 'result' -or $null -eq $parsed.result){return [pscustomobject]@{status='HOLD';reason='ENVELOPE'}}
+              return [pscustomobject]@{status='PASS_ENVELOPE_ONLY';value=$parsed}
+          }
+          
+          $account='0123456789ABCDEF0123456789ABCDEF'
+          $prefix='https://service.invalid/client/v4/accounts/'+$account.ToLowerInvariant()
+          $legacy=$prefix+'/workers/scripts/sample-worker'
+          $planCases=@(
+              @{id='deployments';r='deployments';p=0;url=$legacy+'/deployments'},
+              @{id='latest';r='latest';p=0;url=$legacy+'/versions?per_page=1'},
+              @{id='subdomain';r='subdomain';p=0;url=$legacy+'/subdomain'},
+              @{id='schedules';r='schedules';p=0;url=$legacy+'/schedules'},
+              @{id='domains';r='domains';p=0;url=$prefix+'/workers/domains?service=sample-worker'},
+              @{id='namespaces_first';r='namespaces';p=1;url=$prefix+'/workers/durable_objects/namespaces?per_page=50&page=1'},
+              @{id='namespaces_last';r='namespaces';p=10;url=$prefix+'/workers/durable_objects/namespaces?per_page=50&page=10'},
+              @{id='settings';r='settings';p=0;url=$legacy+'/settings'},
+              @{id='script_settings';r='script_settings';p=0;url=$legacy+'/script-settings'},
+              @{id='token_verify';r='token_verify';p=0;url=$prefix+'/tokens/verify'},
+              @{id='old_version';r='old_version';p=0;url=$prefix+'/workers/workers/sample-worker/versions/00000000-0000-4000-8000-000000000000?include=modules'}
+          )
+          $badPlans=@(
+              @{id='bad_account';a='nothex';r='settings';p=0;reason='ACCOUNT_PROFILE'},
+              @{id='account_array';a=@($account);r='settings';p=0;reason='ACCOUNT_PROFILE'},
+              @{id='account_injection';a=$account+'/';r='settings';p=0;reason='ACCOUNT_PROFILE'},
+              @{id='route_case';a=$account;r='Settings';p=0;reason='ROUTE_PROFILE'},
+              @{id='route_array';a=$account;r=@('settings');p=0;reason='ROUTE_PROFILE'},
+              @{id='route_uri';a=$account;r='https://other.invalid';p=0;reason='ROUTE_PROFILE'},
+              @{id='route_write';a=$account;r='delete';p=0;reason='ROUTE_PROFILE'},
+              @{id='page_zero';a=$account;r='namespaces';p=0;reason='PAGE_PROFILE'},
+              @{id='page_over';a=$account;r='namespaces';p=11;reason='PAGE_PROFILE'},
+              @{id='page_wrong_route';a=$account;r='settings';p=1;reason='PAGE_PROFILE'},
+              @{id='page_string';a=$account;r='namespaces';p='1';reason='ROUTE_PROFILE'}
+          )
+          $planPassed=0
+          foreach($c in $planCases){
+              $v=New-OfflineReadPlan $account $c.r $c.p
+              $ok=$v.status -ceq 'PLAN_ONLY' -and $v.production -ceq 'BLOCKED' -and $v.method -ceq 'GET' -and $v.url -ceq $c.url -and $v.arguments.EndsWith(' --header @- '+$c.url,[StringComparison]::Ordinal) -and $v.arguments.StartsWith('--disable ',[StringComparison]::Ordinal) -and $v.bodyCap -eq 65536 -and $v.stdoutCap -eq 81920 -and $v.stderrCap -eq 8192
+              if($ok){$planPassed++;Write-Output ('PASS_PLAN '+$c.id)}else{Write-Output ('FAIL_PLAN '+$c.id)}
+          }
+          foreach($c in $badPlans){
+              $ok=$false
+              try{$null=New-OfflineReadPlan $c.a $c.r $c.p}catch{$ok=$_.Exception.Message -ceq $c.reason}
+              if($ok){$planPassed++;Write-Output ('PASS_PLAN '+$c.id)}else{Write-Output ('FAIL_PLAN '+$c.id)}
+          }
+          Write-Output ('PLAN_BOUNDARY passed='+$planPassed+' total=22')
+          if($planCases.Count+$badPlans.Count -ne 22 -or $planPassed -ne 22){throw 'PLAN_FAILED'}
+          $good='{"success":true,"errors":[],"messages":[],"result":{}}'
+          $annotation='{"success":true,"errors":[],"messages":[],"result":{"annotations":{"workers/message":"sample","workers/tag":"sample","workers/triggered_by":"sample"}}}'
+          $crlf=[string][char]13+[char]10
+          $enc=[Text.UTF8Encoding]::new($false,$true)
+          function New-Capture($Body,[string]$Extra='',[string]$Status='200 OK',[int]$Length=-1){
+              $bytes=$enc.GetBytes($Body)
+              if($Length -eq -1){$Length=$bytes.Length}
+              $head='HTTP/1.1 '+$Status+$crlf+'Content-Type: application/json'+$crlf+'Content-Length: '+$Length+$crlf+$Extra+$crlf
+              return ,([byte[]]($enc.GetBytes($head)+$bytes))
+          }
+          $cases=@(
+              @{id='valid';b=$good;r='settings';want='PASS_ENVELOPE_ONLY'},
+              @{id='allowed_annotations';b=$annotation;r='old_version';want='PASS_ENVELOPE_ONLY'},
+              @{id='allowed_settings_annotations';b=$annotation;r='script_settings';want='PASS_ENVELOPE_ONLY'},
+              @{id='wrong_route';b=$annotation;r='settings';want='HOLD:RAW_PROFILE'},
+              @{id='unknown_route';b=$good;r='unknown';want='HOLD:ROUTE_PROFILE'},
+              @{id='escaped_annotation';b='{"success":true,"errors":[],"messages":[],"result":{"annotations":{"workers\u002fmessage":"x"}}}';r='old_version';want='PASS_ENVELOPE_ONLY'},
+              @{id='wrong_scope';b='{"success":true,"errors":[],"messages":[],"result":{"workers/message":"x"}}';r='old_version';want='HOLD:RAW_PROFILE'},
+              @{id='nested_wrong_scope';b='{"success":true,"errors":[],"messages":[],"result":{"extra":{"annotations":{"workers/message":"x"}}}}';r='old_version';want='HOLD:RAW_PROFILE'},
+              @{id='array_wrong_scope';b='{"success":true,"errors":[],"messages":[],"result":[{"annotations":{"workers/message":"x"}}]}';r='old_version';want='HOLD:RAW_PROFILE'},
+              @{id='annotation_unknown_slash';b='{"success":true,"errors":[],"messages":[],"result":{"annotations":{"workers/other":"x"}}}';r='old_version';want='HOLD:RAW_PROFILE'},
+              @{id='annotation_case';b='{"success":true,"errors":[],"messages":[],"result":{"annotations":{"Workers/message":"x"}}}';r='old_version';want='HOLD:RAW_PROFILE'},
+              @{id='annotation_scope_case';b='{"success":true,"errors":[],"messages":[],"result":{"Annotations":{"workers/message":"x"}}}';r='old_version';want='HOLD:RAW_PROFILE'},
+              @{id='annotation_duplicate';b='{"success":true,"errors":[],"messages":[],"result":{"annotations":{"workers/message":"x","workers/message":"y"}}}';r='old_version';want='HOLD:RAW_PROFILE'},
+              @{id='annotation_escaped_duplicate';b='{"success":true,"errors":[],"messages":[],"result":{"annotations":{"workers/message":"x","workers\u002fmessage":"y"}}}';r='old_version';want='HOLD:RAW_PROFILE'},
+              @{id='ordinary_case_duplicate';b='{"success":true,"errors":[],"messages":[],"result":{"x":1,"X":2}}';r='settings';want='HOLD:RAW_PROFILE'},
+              @{id='wrong_envelope_case';b='{"Success":true,"errors":[],"messages":[],"result":{}}';r='settings';want='HOLD:ENVELOPE_CASE'},
+              @{id='missing_messages';b='{"success":true,"errors":[],"result":{}}';r='settings';want='HOLD:ENVELOPE_CASE'},
+              @{id='success_string';b='{"success":"true","errors":[],"messages":[],"result":{}}';r='settings';want='HOLD:ENVELOPE'},
+              @{id='success_array';b='{"success":[true],"errors":[],"messages":[],"result":{}}';r='settings';want='HOLD:ENVELOPE'},
+              @{id='success_false';b='{"success":false,"errors":[],"messages":[],"result":{}}';r='settings';want='HOLD:ENVELOPE'},
+              @{id='errors_object';b='{"success":true,"errors":{},"messages":[],"result":{}}';r='settings';want='HOLD:ENVELOPE'},
+              @{id='nonempty_errors';b='{"success":true,"errors":[{}],"messages":[],"result":{}}';r='settings';want='HOLD:ENVELOPE'},
+              @{id='nonempty_messages';b='{"success":true,"errors":[],"messages":[{}],"result":{}}';r='settings';want='HOLD:ENVELOPE'},
+              @{id='null_result';b='{"success":true,"errors":[],"messages":[],"result":null}';r='settings';want='HOLD:ENVELOPE'},
+              @{id='array_result';b='{"success":true,"errors":[],"messages":[],"result":[]}';r='namespaces';want='PASS_ENVELOPE_ONLY'},
+              @{id='array_root';b='[]';r='settings';want='HOLD:ROOT'},
+              @{id='duplicate_header';b=$good;r='settings';extra='content-length: 1'+$crlf;want='HOLD:DUPLICATE_HEADER'},
+              @{id='transfer_header';b=$good;r='settings';extra='Transfer-Encoding: chunked'+$crlf;want='HOLD:ENCODING'},
+              @{id='encoding_header';b=$good;r='settings';extra='Content-Encoding: gzip'+$crlf;want='HOLD:ENCODING'},
+              @{id='redirect';b=$good;r='settings';status='302 Found';want='HOLD:HTTP_STATUS'},
+              @{id='length_mismatch';b=$good;r='settings';length=1;want='HOLD:SIZE'},
+              @{id='exit_nonzero';b=$good;r='settings';exit=60;want='HOLD:PROCESS_RESULT'},
+              @{id='stderr_nonzero';b=$good;r='settings';err=1;want='HOLD:PROCESS_RESULT'},
+              @{id='body_exact';b=$good+(' '*(65536-$good.Length));r='settings';want='PASS_ENVELOPE_ONLY'},
+              @{id='body_over';b=$good+(' '*(65537-$good.Length));r='settings';want='HOLD:SIZE'},
+              @{id='bom';b=([string][char]65279+$good);r='settings';want='HOLD:BOM'}
+          )
+          $passed=0
+          foreach($c in $cases){
+              $status='200 OK';if($c.ContainsKey('status')){$status=$c.status}
+              $extra='';if($c.ContainsKey('extra')){$extra=$c.extra}
+              $length=-1;if($c.ContainsKey('length')){$length=$c.length}
+              $exit=0;if($c.ContainsKey('exit')){$exit=$c.exit}
+              $err=0;if($c.ContainsKey('err')){$err=$c.err}
+              $capture=New-Capture $c.b $extra $status $length
+              $r=Convert-OfflineCapturedResponse $capture $exit $err $c.r
+              $actual=$r.status;if($r.status -cne 'PASS_ENVELOPE_ONLY'){$actual+=':'+$r.reason}
+              if($actual -ceq $c.want){$passed++;Write-Output ('PASS_CAPTURE '+$c.id)}else{Write-Output ('FAIL_CAPTURE '+$c.id+' actual='+$actual+' expected='+$c.want)}
+          }
+          Write-Output ('CAPTURE_BOUNDARY passed='+$passed+' total='+$cases.Count)
+          if($cases.Count -ne 36 -or $passed -ne 36){throw 'CAPTURE_FAILED'}
