@@ -4927,3 +4927,94 @@ jobs:
               & python -I $fixture
               if($LASTEXITCODE -ne 0){throw 'D3_BOUNDARY_FAILED'}
           } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
+      - name: RV21-A signed reference boundary
+        if: ${{ !cancelled() }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $fixture=Join-Path $env:RUNNER_TEMP 'rv21a-synthetic-reference-fixture.py'
+          $source=@'
+          """Offline synthetic signed reference test. NOT a production trust root or authorization."""
+          import hashlib, hmac, json, re, shutil, subprocess, tempfile
+          from pathlib import Path
+          
+          ANCHOR="10ce52d8215e83f1055f445a9e727ca77db6271e7cd3ff479756b6b078829322"
+          PUBLIC=bytes.fromhex("302a300506032b6570032100087663094f3efe8f04e378c681d64bb31ffafbe05ee1c5232d491e4d320bb566")
+          OTHER=bytes.fromhex("302a300506032b65700321004c9a5f3dd6fc8a6a00ba8a13cb597f0cb6d488304b13b2ad8d0085792b120cb4")
+          OTHER_SIG=bytes.fromhex("87bcdc9235ffd2be1d9dc414709627b269fd85c7a6a55dcb5a80fbb7cbfd2bf569afdc851cf057efc52ecde15cccf564905505986ab7b4d9a3f809be43a9ce01")
+          PAYLOAD=b"synthetic read-only reference fixture\n"
+          BASE={"expires":2000,"not_before":1000,"platform":"test-amd64","schema":1,"scope":"synthetic-only","sequence":7,"sha256":"a404f87e54fec1db3b31b8ef5e6df64e50445fcf12be62d3bd796ca3f62e5524","size":38,"target":"fixture.bin"}
+          SIG={"valid":"65fd4931bbf30805078e0f95e2fd585b062646d3c8b10a735a69bcdfcd742949020cfe0286b9ec3da82da134a22a33700ecf66ed26340d86baae1aa8f6effe09","rollback":"e058fe73c0f8e25e5c049ae5ae5903001228002c67612d5f53107328420fbf45a32ce2724b5bad991d6e732f054ca545ec0c842f10e874c461357ff602b9ad05","expired":"067605816a26acf229a66eb57a66634798484ed5f1cf38987344d1d66fdb5c4fc35574e4325d153f624f117702dd29788f761f36bf057a3151aec6f810144f0f","future":"3ddbdaa513bcf38528e5401fa8baff72a947d0cd48753b258e000f28f0b93ec0ed95574d171379480925ef7c34d4090a0ce3cbef159c7a150bd7ec467fd54302","scope":"7ec660005268c3f64398c9005f1bb2ad8764afb9a9f9518298efb286f8efaa3283d030288fcafb01564ca5e157d30533dc144431e7dbeed3c2de99ed9eb2340f","digest":"e0aa52051afdba22d2c79d5c07944360dde516eed6968f7a8ab6080fe03d4933da6f49e2e424b55c34bab95da302e3a47a74d64507337041e842070d18ddd40f","duplicate":"16adc6bebcaaf40e6b59a6032a5f51a78d659a45e7d954fa622ae61c28ed9d59ab1fa0b263dbc4e135ca4acd5c030e6f26bf484407b18d64cde635d5da6b3d02","size":"3f9304b23b4bd284d47ee5251cdd5fd5058a96c38d80d49077bed53d7c4380aef83c501e4a9b2e551fe74bbbef7dcbefcbf86bafbc381f7b037d150142af0703"}
+          
+          
+          def canonical(o):
+              return json.dumps(o,sort_keys=True,separators=(",",":"),ensure_ascii=True).encode("ascii")
+          def pairs(items):
+              out={}
+              for key,value in items:
+                  if key in out: raise ValueError("duplicate")
+                  out[key]=value
+              return out
+          def check(message,signature,key,anchor,payload,now,floor,openssl):
+              # Only test data; anchor, time and floor stand for independently supplied policy.
+              if not isinstance(anchor,str) or not re.fullmatch("[0-9a-f]{64}",anchor):return "HOLD_ANCHOR"
+              if type(key) is not bytes or len(key)!=44 or not hmac.compare_digest(hashlib.sha256(key).hexdigest(),anchor):return "HOLD_ANCHOR"
+              if type(message) is not bytes or not 1<=len(message)<=4096 or type(signature) is not bytes or len(signature)!=64:return "HOLD_INPUT"
+              if type(now) is not int or type(floor) is not int or now<0 or floor<1:return "HOLD_POLICY"
+              try:
+                  with tempfile.TemporaryDirectory() as d:
+                      p=Path(d)
+                      for n,v in (("key.der",key),("message",message),("sig",signature)):(p/n).write_bytes(v)
+                      run=subprocess.run([openssl,"pkeyutl","-verify","-rawin","-pubin","-keyform","DER","-inkey",str(p/"key.der"),"-in",str(p/"message"),"-sigfile",str(p/"sig")],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=5)
+                  if run.returncode!=0:return "HOLD_SIGNATURE"
+              except (OSError,subprocess.TimeoutExpired):return "HOLD_VERIFIER"
+              try:
+                  obj=json.loads(message.decode("ascii"),object_pairs_hook=pairs)
+                  if type(obj) is not dict or set(obj)!=set(BASE) or canonical(obj)!=message:return "HOLD_SCHEMA"
+                  if any(type(obj[x]) is not int for x in ("schema","sequence","not_before","expires","size")):return "HOLD_SCHEMA"
+                  if obj["schema"]!=1 or obj["scope"]!="synthetic-only" or obj["target"]!="fixture.bin" or obj["platform"]!="test-amd64":return "HOLD_SCOPE"
+                  if obj["sequence"]!=floor:return "HOLD_SEQUENCE"
+                  if not 0<=obj["not_before"]<=now<obj["expires"]:return "HOLD_TIME"
+                  if not isinstance(obj["sha256"],str) or not re.fullmatch("[0-9a-f]{64}",obj["sha256"]):return "HOLD_SCHEMA"
+                  if type(payload) is not bytes or not 1<=obj["size"]<=16777216 or len(payload)!=obj["size"]:return "HOLD_SIZE"
+                  if not hmac.compare_digest(hashlib.sha256(payload).hexdigest(),obj["sha256"]):return "HOLD_HASH"
+              except (ValueError,TypeError,RecursionError):return "HOLD_SCHEMA"
+              return "PASS_SYNTHETIC_ONLY"
+          
+          def main():
+              exe=shutil.which("openssl")
+              if not exe:raise SystemExit("HOLD_VERIFIER")
+              msg=canonical(BASE)
+              variants={
+                  "valid":msg,"rollback":canonical(dict(BASE,sequence=6)),"expired":canonical(dict(BASE,expires=1500)),
+                  "future":canonical(dict(BASE,not_before=1501)),"scope":canonical(dict(BASE,scope="other")),
+                  "digest":canonical(dict(BASE,sha256="0"*64)),"duplicate":msg.replace(b'"schema":1',b'"schema":1,"schema":1'),
+                  "size":canonical(dict(BASE,size=39))}
+              expected={"valid":"PASS_SYNTHETIC_ONLY","rollback":"HOLD_SEQUENCE","expired":"HOLD_TIME","future":"HOLD_TIME","scope":"HOLD_SCOPE","digest":"HOLD_HASH","duplicate":"HOLD_SCHEMA","size":"HOLD_SIZE"}
+              tests=[(n,v,bytes.fromhex(SIG[n]),PUBLIC,ANCHOR,PAYLOAD,1500,7,expected[n]) for n,v in variants.items()]
+              sig=bytes.fromhex(SIG["valid"])
+              tests.extend([
+                  ("missing_anchor",msg,sig,PUBLIC,None,PAYLOAD,1500,7,"HOLD_ANCHOR"),
+                  ("substitute_key",msg,OTHER_SIG,OTHER,ANCHOR,PAYLOAD,1500,7,"HOLD_ANCHOR"),
+                  ("wrong_signature",msg,OTHER_SIG,PUBLIC,ANCHOR,PAYLOAD,1500,7,"HOLD_SIGNATURE"),
+                  ("tampered_manifest",msg.replace(b'"sequence":7',b'"sequence":8'),sig,PUBLIC,ANCHOR,PAYLOAD,1500,7,"HOLD_SIGNATURE"),
+                  ("tampered_payload",msg,sig,PUBLIC,ANCHOR,b"X"+PAYLOAD[1:],1500,7,"HOLD_HASH"),
+                  ("missing_signature",msg,b"",PUBLIC,ANCHOR,PAYLOAD,1500,7,"HOLD_INPUT"),
+                  ("missing_floor",msg,sig,PUBLIC,ANCHOR,PAYLOAD,1500,None,"HOLD_POLICY"),
+                  ("missing_time",msg,sig,PUBLIC,ANCHOR,PAYLOAD,None,7,"HOLD_POLICY"),
+                  ("new_floor",msg,sig,PUBLIC,ANCHOR,PAYLOAD,1500,8,"HOLD_SEQUENCE"),
+              ])
+              passed=0
+              for name,m,s,k,a,p,t,f,want in tests:
+                  got=check(m,s,k,a,p,t,f,exe)
+                  ok=got==want;passed+=int(ok)
+                  print(("PASS " if ok else "FAIL ")+name+" "+got,flush=True)
+              print(f"REFERENCE_BOUNDARY passed={passed} total={len(tests)}",flush=True)
+              if passed!=len(tests):raise SystemExit("REFERENCE_BOUNDARY_FAILED")
+          if __name__=="__main__":main()
+          '@
+          try {
+              [IO.File]::WriteAllText($fixture,$source,[Text.UTF8Encoding]::new($false))
+              & python -I $fixture
+              if($LASTEXITCODE -ne 0){throw 'REFERENCE_BOUNDARY_FAILED'}
+          } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
