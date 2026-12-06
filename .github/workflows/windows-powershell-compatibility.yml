@@ -4932,7 +4932,13 @@ jobs:
               ps=replace_once(ps,"--connect-timeout 3 --max-time 5 --max-filesize 65536","--connect-timeout 3 --max-time 30 --max-filesize 65536")
               ps=replace_once(ps,"        $deadline=10000","        $deadline=35000")
               text=replace_once(text,line,"PS_SOURCE = "+json.dumps(ps,ensure_ascii=False))
-              text=replace_once(text,"                    stop.wait(5)","                    stop.wait(40)")
+              # The derived source has two stop.wait(5) calls. Replace only the
+              # newly inserted valid-response stall, never the original stall case.
+              anchor="                    tmp_marker.replace(marker)\n                    stop.wait(5)\n                    return"
+              text=replace_once(text,anchor,anchor.replace("stop.wait(5)","stop.wait(40)"))
+              if text.count("                    stop.wait(5)")!=1 or text.count("                    stop.wait(40)")!=1:
+                  raise RuntimeError("EXTERNAL_DEADLINE_TRANSFORM")
+              compile(text,"<synthetic-deadline-source>","exec")
               return replace_once(text,"cwd=work,env=env,capture_output=True,timeout=18)","cwd=work,env=env,capture_output=True,timeout=45)")
           
           class DeadlinePidList(c.Structure):
