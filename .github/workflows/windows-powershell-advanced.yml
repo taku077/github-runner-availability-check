@@ -544,6 +544,8 @@ jobs:
               ps=replace_once(ps,"    }catch{$code=25}\n    finally{if(-not (Close-FixtureProcess $verifier)){$code=25}}","    }catch{$Diag.verifierStage=8;$code=25}\n    finally{\n        $Diag.verifierBeforeClose=$code\n        $closed=Close-FixtureProcess $verifier\n        $Diag.verifierClose=[int][bool]$closed\n        if(-not $closed){$code=25}\n    }")
               ps=replace_once(ps,"    $o | Add-Member -NotePropertyName preparseCode -NotePropertyValue -1","    $o | Add-Member -NotePropertyName preparseCode -NotePropertyValue -1\n    foreach($diagName in @('verifierStage','verifierOut','verifierErr','verifierBeforeClose','verifierClose')){$o | Add-Member -NotePropertyName $diagName -NotePropertyValue -1}")
               ps=replace_once(ps,"$o.preparseCode=Test-SyntheticPreparseSignature $cap.data $requestIndex $o.acceptedResponses $clock","$o.preparseCode=Test-SyntheticPreparseSignature $cap.data $requestIndex $o.acceptedResponses $clock $o")
+              ps=replace_once(ps,"function Test-SyntheticPreparseSignature(","function Close-SyntheticVerifierProcess($p){\n    if($null -eq $p){return $true}\n    try{\n        if($p.WaitForExit(0)){return $true}\n        try{$p.Kill()}\n        catch{\n            $failure=$_.Exception.GetBaseException()\n            $known=($failure -is [InvalidOperationException]) -or (($failure -is [ComponentModel.Win32Exception]) -and $failure.NativeErrorCode -eq 5)\n            if(-not $known){return $false}\n            # Never infer termination from the exception: require the same process object's bounded wait.\n        }\n        return $p.WaitForExit(1500)\n    }catch{return $false}\n    finally{$p.Dispose()}\n}\nfunction Test-SyntheticPreparseSignature(")
+              ps=replace_once(ps,"$closed=Close-FixtureProcess $verifier","$closed=Close-SyntheticVerifierProcess $verifier")
               text=replace_once(text,line,'PS_SOURCE = '+json.dumps(ps,ensure_ascii=False))
               text=replace_once(text,"    cases=[\"valid\",\"bad_json\",\"untrusted\",\"wrong_name\",\"tampered\",\"wrong_hash\",\"oversize\",\"stall\",\"wrong_image\",\"wrong_cert\"]","    cases=[\"valid\",\"budget_over\",\"body_over\",\"digest_body\",\"digest_header\",\"signed_replay\",\"signed_scope\",\"signed_bad_sig\",\"verifier_stdout\",\"verifier_stderr\",\"verifier_stall\",\"verifier_exit\"]")
               text=replace_once(text,"        stop=threading.Event()\n        with socket.socket","        second=dict(accepted=False,tls=False,request=False,auth=0,scope=False,io_error=False)\n        def serve_pair(listener):\n            serve(listener,ctx,\"valid\" if case in (\"digest_body\",\"digest_header\") else case,obs,stop)\n            if not stop.is_set():serve(listener,ctx,case,second,stop)\n        stop=threading.Event()\n        with socket.socket")
@@ -2153,3 +2155,65 @@ jobs:
               & python -I $fixture
               if($LASTEXITCODE -ne 0){throw 'VERIFIER_TRUST_POLICY_FAILED'}
           } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
+
+      - name: RV22-D3E7R2 verifier cleanup boundary
+        if: ${{ !cancelled() }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          function Close-SyntheticVerifierProcess($p){
+              if($null -eq $p){return $true}
+              try{
+                  if($p.WaitForExit(0)){return $true}
+                  try{$p.Kill()}
+                  catch{
+                      $failure=$_.Exception.GetBaseException()
+                      $known=($failure -is [InvalidOperationException]) -or (($failure -is [ComponentModel.Win32Exception]) -and $failure.NativeErrorCode -eq 5)
+                      if(-not $known){return $false}
+                      # Never infer termination from the exception: require the same process object's bounded wait.
+                  }
+                  return $p.WaitForExit(1500)
+              }catch{return $false}
+              finally{$p.Dispose()}
+          }
+          # Mock only the existing process interface; no real external process or sensitive data.
+          function New-SyntheticCloseMock([bool]$Already,[bool]$Ended,[string]$Mode){
+              $m=[pscustomobject]@{Already=$Already;Ended=$Ended;Mode=$Mode;Waits=0;Kills=0;Disposes=0;Bounds=$true}
+              $m | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
+                  param([int]$ms)
+                  $this.Waits++
+                  if(($this.Waits -eq 1 -and $ms -ne 0) -or ($this.Waits -eq 2 -and $ms -ne 1500) -or $this.Waits -gt 2){$this.Bounds=$false;throw 'MOCK_WAIT_BOUND'}
+                  if($this.Mode -eq 'wait_error'){throw [IO.IOException]::new('synthetic')}
+                  if($this.Waits -eq 1){return $this.Already}
+                  return $this.Ended
+              }
+              $m | Add-Member -MemberType ScriptMethod -Name Kill -Value {
+                  $this.Kills++
+                  if($this.Mode -eq 'access'){throw [ComponentModel.Win32Exception]::new(5)}
+                  if($this.Mode -eq 'exited'){throw [InvalidOperationException]::new('synthetic')}
+                  if($this.Mode -eq 'other'){throw [IO.IOException]::new('synthetic')}
+              }
+              $m | Add-Member -MemberType ScriptMethod -Name Dispose -Value {$this.Disposes++}
+              return $m
+          }
+          $cases=@(
+              @('already',$true,$true,'normal',$true,1,0),
+              @('kill_ok',$false,$true,'normal',$true,2,1),
+              @('access_ended',$false,$true,'access',$true,2,1),
+              @('exited_ended',$false,$true,'exited',$true,2,1),
+              @('access_live',$false,$false,'access',$false,2,1),
+              @('exited_live',$false,$false,'exited',$false,2,1),
+              @('other_error',$false,$true,'other',$false,1,1),
+              @('kill_timeout',$false,$false,'normal',$false,2,1),
+              @('wait_error',$false,$false,'wait_error',$false,1,0)
+          )
+          $passed=0
+          foreach($case in $cases){
+              $m=New-SyntheticCloseMock $case[1] $case[2] $case[3]
+              $got=Close-SyntheticVerifierProcess $m
+              $ok=($got -is [bool]) -and ($got -eq $case[4]) -and ($m.Waits -eq $case[5]) -and ($m.Kills -eq $case[6]) -and ($m.Disposes -eq 1) -and $m.Bounds
+              if($ok){$passed++}
+              [Console]::WriteLine(('VERIFIER_CLEANUP_CASE '+$case[0]+' expected='+$ok))
+          }
+          [Console]::WriteLine(('VERIFIER_CLEANUP_BOUNDARY passed='+$passed+' total='+$cases.Count))
+          if($passed -ne 9 -or $cases.Count -ne 9){throw 'VERIFIER_CLEANUP_BOUNDARY_FAILED'}
