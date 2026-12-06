@@ -5325,3 +5325,463 @@ jobs:
               & python -I $fixture
               if($LASTEXITCODE -ne 0){throw 'PIPE_BUDGET_FAILED'}
           } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
+      - name: RV22-D3C generic loopback TLS pipe budget fixture
+        if: always()
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fixture = Join-Path $env:RUNNER_TEMP ('tls-pipe-budget-' + [Guid]::NewGuid().ToString('N') + '.py')
+          $source = @'
+          """Generic synthetic bounded pipe test under a creation-time Windows Job Object. No production authorization."""
+          import ctypes as c
+          from ctypes import wintypes as w
+          import json
+          import os
+          import pathlib
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          
+          k=c.WinDLL("kernel32",use_last_error=True)
+          def api(name,result,*args):
+              fn=getattr(k,name);fn.restype=result;fn.argtypes=args
+              return fn
+          class BasicLimit(c.Structure):
+              _fields_=[("PerProcessUserTimeLimit",c.c_longlong),
+                        ("PerJobUserTimeLimit",c.c_longlong),
+                        ("LimitFlags",w.DWORD),
+                        ("MinimumWorkingSetSize",c.c_size_t),
+                        ("MaximumWorkingSetSize",c.c_size_t),
+                        ("ActiveProcessLimit",w.DWORD),
+                        ("Affinity",c.c_size_t),
+                        ("PriorityClass",w.DWORD),
+                        ("SchedulingClass",w.DWORD)]
+          class IoCounters(c.Structure):
+              _fields_=[(name,c.c_ulonglong) for name in
+                        ("ReadOperationCount","WriteOperationCount","OtherOperationCount",
+                         "ReadTransferCount","WriteTransferCount","OtherTransferCount")]
+          class ExtendedLimit(c.Structure):
+              _fields_=[("BasicLimitInformation",BasicLimit),("IoInfo",IoCounters),
+                        ("ProcessMemoryLimit",c.c_size_t),("JobMemoryLimit",c.c_size_t),
+                        ("PeakProcessMemoryUsed",c.c_size_t),("PeakJobMemoryUsed",c.c_size_t)]
+          create=api("CreateJobObjectW",w.HANDLE,w.LPVOID,w.LPCWSTR)
+          set_info=api("SetInformationJobObject",w.BOOL,w.HANDLE,c.c_int,w.LPVOID,w.DWORD)
+          query=api("QueryInformationJobObject",w.BOOL,w.HANDLE,c.c_int,w.LPVOID,w.DWORD,c.POINTER(w.DWORD))
+          assign=api("AssignProcessToJobObject",w.BOOL,w.HANDLE,w.HANDLE)
+          current=api("GetCurrentProcess",w.HANDLE)
+          isin=api("IsProcessInJob",w.BOOL,w.HANDLE,w.HANDLE,c.POINTER(w.BOOL))
+          get_flags=api("GetHandleInformation",w.BOOL,w.HANDLE,c.POINTER(w.DWORD))
+          open_process=api("OpenProcess",w.HANDLE,w.DWORD,w.BOOL,w.DWORD)
+          wait=api("WaitForSingleObject",w.DWORD,w.HANDLE,w.DWORD)
+          close=api("CloseHandle",w.BOOL,w.HANDLE)
+          KILL_ON_CLOSE=0x2000
+          BREAKAWAY=0x0800|0x1000
+          SYNCHRONIZE=0x00100000
+          QUERY_LIMITED=0x1000
+          WAIT_OBJECT_0=0
+          WAIT_TIMEOUT=258
+          
+          def checked(value):
+              if not value: raise c.WinError(c.get_last_error())
+          def in_job(process,job):
+              b=w.BOOL()
+              checked(isin(process,job,c.byref(b)))
+              return bool(b.value)
+          query_image=api("QueryFullProcessImageNameW",w.BOOL,w.HANDLE,w.DWORD,w.LPWSTR,c.POINTER(w.DWORD))
+          def image_is(handle,path):
+              buf=c.create_unicode_buffer(32768);size=w.DWORD(len(buf))
+              checked(query_image(handle,0,buf,c.byref(size)))
+              return os.path.normcase(buf.value)==os.path.normcase(str(path))
+          def proc_handle(pid):
+              h=open_process(SYNCHRONIZE|QUERY_LIMITED,False,pid)
+              checked(h)
+              return h
+          
+          class Startup(c.Structure):
+              _fields_=[("cb",w.DWORD),("lpReserved",w.LPWSTR),("lpDesktop",w.LPWSTR),
+                        ("lpTitle",w.LPWSTR),("dwX",w.DWORD),("dwY",w.DWORD),
+                        ("dwXSize",w.DWORD),("dwYSize",w.DWORD),("dwXCountChars",w.DWORD),
+                        ("dwYCountChars",w.DWORD),("dwFillAttribute",w.DWORD),("dwFlags",w.DWORD),
+                        ("wShowWindow",w.WORD),("cbReserved2",w.WORD),("lpReserved2",w.LPVOID),
+                        ("hStdInput",w.HANDLE),("hStdOutput",w.HANDLE),("hStdError",w.HANDLE)]
+          class StartupEx(c.Structure):
+              _fields_=[("StartupInfo",Startup),("lpAttributeList",w.LPVOID)]
+          class ProcessInfo(c.Structure):
+              _fields_=[("hProcess",w.HANDLE),("hThread",w.HANDLE),("dwProcessId",w.DWORD),("dwThreadId",w.DWORD)]
+          class Accounting(c.Structure):
+              _fields_=[("TotalUserTime",c.c_longlong),("TotalKernelTime",c.c_longlong),
+                        ("ThisPeriodTotalUserTime",c.c_longlong),("ThisPeriodTotalKernelTime",c.c_longlong),
+                        ("TotalPageFaultCount",w.DWORD),("TotalProcesses",w.DWORD),
+                        ("ActiveProcesses",w.DWORD),("TotalTerminatedProcesses",w.DWORD)]
+          init_attr=api("InitializeProcThreadAttributeList",w.BOOL,w.LPVOID,w.DWORD,w.DWORD,c.POINTER(c.c_size_t))
+          update_attr=api("UpdateProcThreadAttribute",w.BOOL,w.LPVOID,w.DWORD,c.c_size_t,w.LPVOID,c.c_size_t,w.LPVOID,c.POINTER(c.c_size_t))
+          delete_attr=api("DeleteProcThreadAttributeList",None,w.LPVOID)
+          create_process=api("CreateProcessW",w.BOOL,w.LPCWSTR,w.LPWSTR,w.LPVOID,w.LPVOID,w.BOOL,w.DWORD,w.LPVOID,w.LPCWSTR,c.POINTER(StartupEx),c.POINTER(ProcessInfo))
+          resume=api("ResumeThread",w.DWORD,w.HANDLE)
+          terminate=api("TerminateJobObject",w.BOOL,w.HANDLE,w.UINT)
+          terminate_process=api("TerminateProcess",w.BOOL,w.HANDLE,w.UINT)
+          exit_code=api("GetExitCodeProcess",w.BOOL,w.HANDLE,c.POINTER(w.DWORD))
+          JOB_LIST=0x0002000D
+          CREATE_FLAGS=0x00080000|0x00000004|0x00000400|0x08000000
+          
+          def new_job():
+              job=create(None,None)
+              checked(job)
+              try:
+                  limits=ExtendedLimit()
+                  limits.BasicLimitInformation.LimitFlags=KILL_ON_CLOSE
+                  checked(set_info(job,9,c.byref(limits),c.sizeof(limits)))
+                  actual=ExtendedLimit();flags=w.DWORD()
+                  checked(query(job,9,c.byref(actual),c.sizeof(actual),None))
+                  checked(get_flags(job,c.byref(flags)))
+                  if actual.BasicLimitInformation.LimitFlags!=KILL_ON_CLOSE or flags.value&1:
+                      raise RuntimeError("JOB_POLICY")
+                  return job
+              except BaseException:
+                  close(job);raise
+          def stats(job):
+              a=Accounting()
+              checked(query(job,1,c.byref(a),c.sizeof(a),None))
+              return a.TotalProcesses,a.ActiveProcesses
+          
+          
+          # Isolated generic pipe fixture. No network, external data, or credential reads.
+          class Security(c.Structure):
+              _fields_=[("nLength",w.DWORD),("lpSecurityDescriptor",w.LPVOID),("bInheritHandle",w.BOOL)]
+          create_pipe=api("CreatePipe",w.BOOL,c.POINTER(w.HANDLE),c.POINTER(w.HANDLE),c.POINTER(Security),w.DWORD)
+          set_flags=api("SetHandleInformation",w.BOOL,w.HANDLE,w.DWORD,w.DWORD)
+          peek=api("PeekNamedPipe",w.BOOL,w.HANDLE,w.LPVOID,w.DWORD,c.POINTER(w.DWORD),c.POINTER(w.DWORD),c.POINTER(w.DWORD))
+          read=api("ReadFile",w.BOOL,w.HANDLE,w.LPVOID,w.DWORD,c.POINTER(w.DWORD),w.LPVOID)
+          HANDLE_LIST=0x00020002
+          BROKEN_PIPE=109
+          STARTF_USESTDHANDLES=0x100
+          CHUNK=4096
+          DISCARD_CAP=131072
+          
+          def pipe_pair():
+              a,b=w.HANDLE(),w.HANDLE()
+              sa=Security(c.sizeof(Security),None,True)
+              checked(create_pipe(c.byref(a),c.byref(b),c.byref(sa),4096))
+              return a.value,b.value
+          
+          def launch(job,work,code,handles):
+              size=c.c_size_t()
+              init_attr(None,2,0,c.byref(size))
+              if not 0<size.value<=65536:raise RuntimeError("ATTR_SIZE")
+              storage=c.create_string_buffer(size.value)
+              checked(init_attr(storage,2,0,c.byref(size)))
+              try:
+                  jobs=(w.HANDLE*1)(job)
+                  inherit=(w.HANDLE*3)(*handles)
+                  checked(update_attr(storage,0,JOB_LIST,jobs,c.sizeof(jobs),None,None))
+                  checked(update_attr(storage,0,HANDLE_LIST,inherit,c.sizeof(inherit),None,None))
+                  si=StartupEx();si.StartupInfo.cb=c.sizeof(si);si.lpAttributeList=c.cast(storage,w.LPVOID)
+                  si.StartupInfo.dwFlags=STARTF_USESTDHANDLES
+                  si.StartupInfo.hStdInput,si.StartupInfo.hStdOutput,si.StartupInfo.hStdError=handles
+                  cmd=c.create_unicode_buffer(subprocess.list2cmdline([sys.executable,"-I","-c",code]))
+                  root=os.environ.get("SystemRoot")
+                  if not root or not pathlib.Path(root).is_absolute():raise RuntimeError("SYSTEMROOT")
+                  env={"SYSTEMROOT":root,"WINDIR":root,"TEMP":str(work),"TMP":str(work)}
+                  block=c.create_unicode_buffer("\0".join(k+"="+v for k,v in sorted(env.items()))+"\0\0")
+                  pi=ProcessInfo()
+                  checked(create_process(sys.executable,cmd,None,None,True,CREATE_FLAGS,block,str(work),c.byref(si),c.byref(pi)))
+                  return pi
+              finally:delete_attr(storage)
+          
+          def available(h):
+              n=w.DWORD()
+              if peek(h,None,0,None,c.byref(n),None):return n.value
+              if c.get_last_error()==BROKEN_PIPE:return None
+              raise c.WinError(c.get_last_error())
+          
+          def take(h,n):
+              if not 1<=n<=CHUNK:raise RuntimeError("READ_BOUND")
+              buf=c.create_string_buffer(n);got=w.DWORD()
+              checked(read(h,buf,n,c.byref(got),None))
+              if not 1<=got.value<=n:raise RuntimeError("READ_RESULT")
+              return buf.raw[:got.value]
+          
+          def settle(job,pi,readers,until,discard):
+              # Only the private pipes. No unbounded read or wait. After termination, discard
+              # buffered synthetic bytes under a separate cap; do not treat closing a handle as EOF.
+              eof=[False,False];dropped=0
+              while time.monotonic()<until:
+                  for i,h in enumerate(readers):
+                      if eof[i]:continue
+                      n=available(h)
+                      if n is None:eof[i]=True
+                      elif n and discard:
+                          if dropped>=DISCARD_CAP:return False
+                          part=take(h,min(CHUNK,n,DISCARD_CAP-dropped));dropped+=len(part)
+                      elif n:return False
+                  if all(eof) and wait(pi.hProcess,0)==WAIT_OBJECT_0 and stats(job)[1]==0:return True
+                  time.sleep(.005)
+              return False
+          
+          def one(work,code,deadline,budget,outcap,errcap):
+              job=new_job();owned=[];pi=None;readers=[];result=None
+              def own_pair():
+                  a,b=pipe_pair();owned.extend((a,b));return a,b
+              def release(h):
+                  checked(close(h));owned.remove(h)
+              try:
+                  ir,iw=own_pair();orr,ow=own_pair();er,ew=own_pair()
+                  readers=[orr,er]
+                  for h in (iw,orr,er):
+                      checked(set_flags(h,1,0))
+                  release(iw) # child's stdin is EOF, never supplied a secret
+                  if time.monotonic()>=deadline:return {"reason":"PRESTART_DEADLINE","ok":False}
+                  pi=launch(job,work,code,(ir,ow,ew))
+                  if not in_job(pi.hProcess,job) or wait(pi.hProcess,0)!=WAIT_TIMEOUT or stats(job)[1]!=1:
+                      raise RuntimeError("PRE_RESUME_MEMBERSHIP")
+                  for h in (ir,ow,ew):release(h)
+                  if time.monotonic()>=deadline:raise RuntimeError("PRE_RESUME_DEADLINE")
+                  if resume(pi.hThread)!=1:raise RuntimeError("RESUME_STATE")
+                  accepted=[bytearray(),bytearray()];caps=[outcap,errcap];eof=[False,False]
+                  reason=None;overflow=0
+                  while reason is None:
+                      if time.monotonic()>=deadline:reason="DEADLINE";break
+                      for i,h in enumerate(readers):
+                          if eof[i]:continue
+                          if time.monotonic()>=deadline:reason="DEADLINE";break
+                          avail=available(h)
+                          if avail is None:eof[i]=True;continue
+                          if not avail:continue
+                          own_left=caps[i]-len(accepted[i])
+                          total_left=budget["cap"]-budget["used"]
+                          if min(own_left,total_left)<0:raise RuntimeError("BUDGET_STATE")
+                          part=take(h,min(CHUNK,avail,own_left+1,total_left+1))
+                          n=len(part)
+                          if n>total_left:reason="TOTAL_CAP";overflow=n-total_left;break
+                          if n>own_left:reason=("STDOUT_CAP","STDERR_CAP")[i];overflow=n-own_left;break
+                          accepted[i].extend(part);budget["used"]+=n
+                      if reason is not None:break
+                      state=wait(pi.hProcess,0)
+                      if state not in (WAIT_OBJECT_0,WAIT_TIMEOUT):raise RuntimeError("WAIT_STATE")
+                      if all(eof) and state==WAIT_OBJECT_0 and stats(job)[1]==0:
+                          x=w.DWORD();checked(exit_code(pi.hProcess,c.byref(x)))
+                          if time.monotonic()>=deadline:reason="DEADLINE";break
+                          return {"reason":"OK" if x.value==0 and not accepted[1] else "PROCESS_RESULT",
+                                  "ok":x.value==0 and not accepted[1],"out":bytes(accepted[0]),"err":len(accepted[1]),"eof":True}
+                      time.sleep(.005)
+                  # Abort requires a live known root and verified scope for this negative test.
+                  live=wait(pi.hProcess,0)==WAIT_TIMEOUT
+                  member=in_job(pi.hProcess,job)
+                  checked(terminate(job,90))
+                  settled=settle(job,pi,readers,time.monotonic()+5,True)
+                  x=w.DWORD()
+                  if settled:checked(exit_code(pi.hProcess,c.byref(x)))
+                  return {"reason":reason,"ok":False,"stopped":live and member and settled and x.value==90,
+                          "overflow":overflow,"eof":settled,"used":budget["used"]}
+              finally:
+                  # All handles are owned by this fixture. No arbitrary PID lookup or kill.
+                  if pi is not None:
+                      if wait(pi.hProcess,0)!=WAIT_OBJECT_0:
+                          terminate(job,91)
+                          if wait(pi.hProcess,1000)!=WAIT_OBJECT_0:
+                              terminate_process(pi.hProcess,92)
+                              wait(pi.hProcess,1000)
+                      close(pi.hThread);close(pi.hProcess)
+                  for h in owned:close(h)
+                  close(job) # R10 kill-on-close verified at creation
+          
+          def child(n=0,err=0,delay=0,stall=False):
+              # Fixed synthetic bytes, no caller-supplied code in the test suite.
+              return ("import os,msvcrt,time\n"
+                      "msvcrt.setmode(1,os.O_BINARY);msvcrt.setmode(2,os.O_BINARY)\n"
+                      "time.sleep("+str(delay)+")\n"
+                      "for fd,n,b in ((1,"+str(n)+",b'A'),(2,"+str(err)+",b'E')):\n"
+                      " while n:\n"
+                      "  k=os.write(fd,b*min(n,4096));n-=k\n"
+                      +("time.sleep(30)\n" if stall else ""))
+          
+          def main():
+              results=[]
+              with tempfile.TemporaryDirectory(prefix="pipe-budget-") as td:
+                  work=pathlib.Path(td)
+                  def check(name,ok):results.append(bool(ok));print(("PASS " if ok else "FAIL ")+name,flush=True)
+                  b={"cap":8192,"used":0};end=time.monotonic()+12
+                  r=one(work,child(4096),end,b,4096,1024)
+                  s=one(work,child(4096),end,b,4096,1024)
+                  check("exact_shared",r.get("ok") is True and s.get("ok") is True and r.get("out")==s.get("out")==b"A"*4096 and b["used"]==8192)
+                  for name,n,e,total,outcap,errcap,want in (
+                      ("stdout_over",8192,0,65536,4096,1024,"STDOUT_CAP"),
+                      ("stderr_over",0,4096,65536,4096,1024,"STDERR_CAP"),
+                      ("total_over",8192,0,4096,8192,1024,"TOTAL_CAP")):
+                      b={"cap":total,"used":0}
+                      q=one(work,child(n,e,stall=True),time.monotonic()+12,b,outcap,errcap)
+                      check(name,q.get("reason")==want and q.get("stopped") is True and q.get("eof") is True and q.get("overflow")==1 and b["used"]<=min(total,outcap if n else errcap))
+                  b={"cap":6000,"used":0};end=time.monotonic()+12
+                  r=one(work,child(4096),end,b,8192,1024)
+                  s=one(work,child(4096,stall=True),end,b,8192,1024)
+                  check("shared_over_second",r.get("ok") is True and s.get("reason")=="TOTAL_CAP" and s.get("stopped") is True and s.get("overflow")==1 and b["used"]<=6000)
+                  b={"cap":8192,"used":0};end=time.monotonic()+5
+                  r=one(work,child(32,delay=1),end,b,8192,1024)
+                  s=one(work,child(stall=True),end,b,8192,1024)
+                  check("shared_deadline_second",r.get("ok") is True and s.get("reason")=="DEADLINE" and s.get("stopped") is True and s.get("eof") is True)
+                  b={"cap":8192,"used":0}
+                  q=one(work,child(32,err=1),time.monotonic()+12,b,8192,1024)
+                  check("stderr_nonzero",q.get("reason")=="PROCESS_RESULT" and q.get("ok") is False and q.get("eof") is True)
+              print("PIPE_BUDGET passed="+str(sum(results))+" total="+str(len(results)),flush=True)
+              if len(results)!=7 or not all(results):raise SystemExit(1)
+          
+          # Separate, synthetic TLS fixture. The pipe reader remains single-threaded.
+          # No curl execution, cloud endpoints, real credentials, or production authorization.
+          import shutil
+          import ssl
+          import socket
+          
+          REQ=b"GET /test HTTP/1.1\r\nHost: fixture.invalid\r\nConnection: close\r\n\r\n"
+          
+          def response(n):
+              return (b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: "+
+                      str(n).encode("ascii")+b"\r\nConnection: close\r\n\r\n"+b"A"*n)
+          
+          SERVER=r"""
+          import os,pathlib,socket,ssl,sys,time
+          work=pathlib.Path(WORK)
+          ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+          ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+          ctx.load_cert_chain(CERT,KEY)
+          try:
+              with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as s:
+                  s.bind(("127.0.0.1",0));s.listen(1);s.settimeout(20)
+                  (work/"port.tmp").write_text(str(s.getsockname()[1]),encoding="ascii")
+                  (work/"port.tmp").replace(work/"port")
+                  conn,_=s.accept()
+                  with conn:
+                      conn.settimeout(20)
+                      with ctx.wrap_socket(conn,server_side=True) as t:
+                          request=b""
+                          while b"\r\n\r\n" not in request and len(request)<1024:
+                              b=t.recv(min(256,1024-len(request)))
+                              if not b:break
+                              request+=b
+                          if request!=REQ:sys.exit(2)
+                          (work/"observed").write_bytes(b"ok")
+                          if MODE!="stall":
+                              t.sendall(RESPONSE)
+                          if MODE!="normal":
+                              time.sleep(20)
+                          else:
+                              t.unwrap().close()
+          except (OSError,ssl.SSLError,ValueError):
+              sys.exit(3)
+          """
+          CLIENT=r"""
+          import os,msvcrt,socket,ssl,sys
+          msvcrt.setmode(1,os.O_BINARY)
+          try:
+              ctx=ssl.create_default_context(cafile=CERT)
+              ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+              with socket.create_connection(("127.0.0.1",PORT),timeout=20) as s:
+                  with ctx.wrap_socket(s,server_hostname=HOST,suppress_ragged_eofs=False) as t:
+                      t.sendall(REQ)
+                      while True:
+                          b=t.recv(4096)
+                          if not b:break
+                          pos=0
+                          while pos<len(b):
+                              n=os.write(1,b[pos:])
+                              if n<=0:sys.exit(5)
+                              pos+=n
+                      t.unwrap().close()
+          except (OSError,ssl.SSLError,ValueError):
+              sys.exit(4)
+          """
+          
+          def prelude(**values):
+              return "".join(k+"="+repr(v)+"\n" for k,v in values.items())
+          
+          def tls_case(work,cert,key,mode,n,deadline,budget,outcap,host="fixture.invalid"):
+              work.mkdir()
+              job=new_job();owned=[];pi=None;readers=[]
+              def pair():
+                  a,b=pipe_pair();owned.extend((a,b));return a,b
+              def release(h):
+                  checked(close(h));owned.remove(h)
+              try:
+                  ir,iw=pair();orr,ow=pair();er,ew=pair();readers=[orr,er]
+                  for h in (iw,orr,er):checked(set_flags(h,1,0))
+                  release(iw)
+                  if time.monotonic()>=deadline:raise RuntimeError("SERVER_PRESTART_DEADLINE")
+                  code=prelude(WORK=str(work),CERT=str(cert),KEY=str(key),MODE=mode,REQ=REQ,RESPONSE=response(n))+SERVER
+                  pi=launch(job,work,code,(ir,ow,ew))
+                  if not in_job(pi.hProcess,job) or wait(pi.hProcess,0)!=WAIT_TIMEOUT or stats(job)[1]!=1:raise RuntimeError("SERVER_SCOPE")
+                  for h in (ir,ow,ew):release(h)
+                  if time.monotonic()>=deadline:raise RuntimeError("SERVER_PRE_RESUME_DEADLINE")
+                  if resume(pi.hThread)!=1:raise RuntimeError("SERVER_RESUME")
+                  marker=work/"port"
+                  while not marker.exists() and time.monotonic()<deadline and wait(pi.hProcess,0)==WAIT_TIMEOUT:time.sleep(.005)
+                  if not marker.is_file() or marker.stat().st_size>5 or time.monotonic()>=deadline:raise RuntimeError("SERVER_READY")
+                  port=marker.read_text(encoding="ascii")
+                  if not port.isascii() or not port.isdecimal() or not 1<=int(port)<=65535:raise RuntimeError("SERVER_PORT")
+                  code=prelude(CERT=str(cert),PORT=int(port),HOST=host,REQ=REQ)+CLIENT
+                  result=one(work,code,deadline,budget,outcap,1024)
+                  observed=work/"observed"
+                  result["request"]=observed.is_file() and observed.stat().st_size==2 and observed.read_bytes()==b"ok"
+                  # The server is a separate creation-time job, outside the reader's process.
+                  # Normal case must exit cleanly; abnormal case is explicitly stopped.
+                  if mode=="normal" and host=="fixture.invalid" and result.get("ok"):
+                      settled=settle(job,pi,readers,time.monotonic()+5,False)
+                      x=w.DWORD()
+                      if settled:checked(exit_code(pi.hProcess,c.byref(x)))
+                      result["serverDone"]=settled and x.value==0
+                  else:
+                      state=wait(pi.hProcess,0)
+                      if state==WAIT_TIMEOUT:checked(terminate(job,90))
+                      elif state!=WAIT_OBJECT_0:raise RuntimeError("SERVER_WAIT")
+                      result["serverDone"]=settle(job,pi,readers,time.monotonic()+5,True)
+                  return result
+              finally:
+                  if pi is not None:
+                      if wait(pi.hProcess,0)!=WAIT_OBJECT_0:
+                          terminate(job,91)
+                          if wait(pi.hProcess,1000)!=WAIT_OBJECT_0:
+                              terminate_process(pi.hProcess,92);wait(pi.hProcess,1000)
+                      close(pi.hThread);close(pi.hProcess)
+                  for h in owned:close(h)
+                  close(job)
+          
+          def tls_main():
+              results=[]
+              with tempfile.TemporaryDirectory(prefix="tls-pipe-budget-") as td:
+                  root=pathlib.Path(td);cert=root/"cert.pem";key=root/"key.pem"
+                  exe=shutil.which("openssl.exe")
+                  if not exe or not pathlib.Path(exe).is_absolute():raise RuntimeError("OPENSSL_MISSING")
+                  gen=subprocess.run([exe,"req","-x509","-newkey","rsa:2048","-sha256","-nodes","-days","1",
+                      "-subj","/CN=fixture.invalid","-addext","subjectAltName=DNS:fixture.invalid",
+                      "-addext","extendedKeyUsage=serverAuth","-keyout",str(key),"-out",str(cert)],
+                      cwd=root,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=20)
+                  if gen.returncode or not cert.is_file() or not key.is_file():raise RuntimeError("CERT_SETUP")
+                  def check(name,ok):results.append(bool(ok));print(("PASS " if ok else "FAIL ")+name,flush=True)
+                  n=2048;size=len(response(n))
+                  b={"cap":size*2,"used":0};end=time.monotonic()+15
+                  a=tls_case(root/"normal1",cert,key,"normal",n,end,b,size)
+                  z=tls_case(root/"normal2",cert,key,"normal",n,end,b,size)
+                  check("tls_shared_exact",all(x.get("ok") is True and x.get("request") is True and x.get("serverDone") is True and x.get("out")==response(n) for x in (a,z)) and b["used"]==size*2)
+                  b={"cap":size*2,"used":0}
+                  a=tls_case(root/"over",cert,key,"hold",n,time.monotonic()+15,b,size-1)
+                  check("tls_stdout_over",a.get("reason")=="STDOUT_CAP" and a.get("stopped") is True and a.get("overflow")==1 and a.get("eof") is True and a.get("request") is True and a.get("serverDone") is True and b["used"]<=size-1)
+                  b={"cap":size*2-1,"used":0};end=time.monotonic()+15
+                  a=tls_case(root/"shared1",cert,key,"normal",n,end,b,size)
+                  z=tls_case(root/"shared2",cert,key,"hold",n,end,b,size)
+                  check("tls_shared_over",a.get("ok") is True and a.get("out")==response(n) and a.get("request") is True and a.get("serverDone") is True and z.get("reason")=="TOTAL_CAP" and z.get("stopped") is True and z.get("overflow")==1 and z.get("request") is True and z.get("serverDone") is True and b["used"]<=size*2-1)
+                  b={"cap":size*3,"used":0};end=time.monotonic()+7
+                  a=tls_case(root/"deadline1",cert,key,"normal",n,end,b,size)
+                  z=tls_case(root/"deadline2",cert,key,"stall",n,end,b,size)
+                  check("tls_shared_deadline",a.get("ok") is True and a.get("out")==response(n) and a.get("serverDone") is True and z.get("reason")=="DEADLINE" and z.get("stopped") is True and z.get("eof") is True and z.get("request") is True and z.get("serverDone") is True and b["used"]==size)
+                  b={"cap":size,"used":0}
+                  a=tls_case(root/"wrongname",cert,key,"normal",n,time.monotonic()+15,b,size,"wrong.invalid")
+                  check("tls_wrong_name",a.get("ok") is False and a.get("reason")=="PROCESS_RESULT" and a.get("eof") is True and a.get("request") is False and a.get("serverDone") is True and b["used"]==0)
+              print("TLS_PIPE_BUDGET passed="+str(sum(results))+" total="+str(len(results)),flush=True)
+              if len(results)!=5 or not all(results):raise SystemExit(1)
+          
+          if __name__=="__main__":tls_main()
+          '@
+          try {
+              [IO.File]::WriteAllText($fixture,$source,[Text.UTF8Encoding]::new($false))
+              & python -I $fixture
+              if($LASTEXITCODE -ne 0){throw 'TLS_PIPE_BUDGET_FAILED'}
+          } finally { Remove-Item -LiteralPath $fixture -ErrorAction SilentlyContinue }
