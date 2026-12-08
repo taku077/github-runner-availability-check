@@ -1,0 +1,110 @@
+name: Public Windows PowerShell transport probe
+on:
+  push:
+    branches: [dev/ps51-public-transport-probe]
+    paths: ['.github/workflows/ps51-public-transport-probe.yml']
+permissions: {}
+jobs:
+  native-probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - name: Built-in PowerShell only; synthetic loopback data
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Check([bool]$condition, [string]$name) {
+            if (-not $condition) { throw "FAIL: $name" }
+            Write-Output "PASS: $name"
+          }
+          Check ($PSVersionTable.PSVersion.Major -eq 5 -and $PSVersionTable.PSVersion.Minor -eq 1) 'windows-powershell-5.1'
+          $obj = ConvertFrom-Json '{"success":true,"empty":[],"single":[{"id":1}],"missing_value":null,"flag":"true","number":1}'
+          Check ($obj.success -is [bool] -and $obj.success) 'json-real-boolean'
+          Check ($obj.empty -is [array] -and $obj.empty.Count -eq 0) 'json-empty-array'
+          Check ($obj.single -is [array] -and $obj.single.Count -eq 1) 'json-single-array'
+          Check (($obj.PSObject.Properties.Name -contains 'missing_value') -and $null -eq $obj.missing_value -and -not ($obj.PSObject.Properties.Name -contains 'absent')) 'null-versus-absent'
+          Write-Output ('DIAGNOSTIC coercion_string_true=' + ($obj.flag -eq $true) + ' coercion_number_one=' + ($obj.number -eq $true))
+          Check (-not ($obj.flag -is [bool]) -and -not ($obj.number -is [bool])) 'strict-boolean-rejects-coercion'
+          $root = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
+          [void][IO.Directory]::CreateDirectory($root)
+          $marker = Join-Path $root 'fixture'
+          try {
+            $f = [IO.File]::Open($marker,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+            try {
+              $b = [Text.Encoding]::UTF8.GetBytes('synthetic-marker')
+              $f.Write($b,0,$b.Length); $f.Flush($true)
+            } finally { $f.Dispose() }
+            $rejected = $false
+            try { $f2 = [IO.File]::Open($marker,[IO.FileMode]::CreateNew); $f2.Dispose() } catch [IO.IOException] { $rejected = $true }
+            Check ($rejected -and [IO.File]::ReadAllText($marker) -ceq 'synthetic-marker') 'exclusive-marker-no-overwrite'
+          } finally { Remove-Item -LiteralPath $root -Recurse -Force }
+          $job = Start-Job -ScriptBlock {
+            $ErrorActionPreference = 'Stop'
+            $server = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+            try {
+              $server.Start()
+              $port = ([Net.IPEndPoint]$server.LocalEndpoint).Port
+              Write-Output "PORT=$port"
+              $deadline = [DateTime]::UtcNow.AddSeconds(40)
+              while ([DateTime]::UtcNow -lt $deadline) {
+                if (-not $server.Pending()) { Start-Sleep -Milliseconds 50; continue }
+                $client = $server.AcceptTcpClient()
+                try {
+                  $client.ReceiveTimeout = 3000; $client.SendTimeout = 3000
+                  $stream = $client.GetStream()
+                  $reader = [IO.StreamReader]::new($stream,[Text.Encoding]::ASCII)
+                  $line = $reader.ReadLine()
+                  do { $header = $reader.ReadLine() } while ($null -ne $header -and $header -ne '')
+                  $path = ($line -split ' ')[1]
+                  Write-Output "REQUEST=$path"
+                  $body = '{"success":true,"result":[]}'
+                  $status = '200 OK'
+                  $extra = ''
+                  $crlf = [string][char]13 + [char]10
+                  if ($path -eq '/redirect') {
+                    $status = '302 Found'
+                    $extra = "Location: http://127.0.0.1:$port/target" + $crlf
+                  }
+                  $bytes = [Text.Encoding]::UTF8.GetBytes($body)
+                  $head = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 $status" + $crlf + "Content-Type: application/json; charset=utf-8" + $crlf + "Content-Length: $($bytes.Length)" + $crlf + $extra + "Connection: close" + $crlf + $crlf)
+                  $stream.Write($head,0,$head.Length); $stream.Write($bytes,0,$bytes.Length); $stream.Flush()
+                } finally { $client.Dispose() }
+              }
+            } finally { $server.Stop() }
+          }
+          try {
+            $portLine = $null
+            for ($i=0; $i -lt 150 -and -not $portLine; $i++) {
+              $portLine = @(Receive-Job $job -Keep | Where-Object { $_ -match '^PORT=\d+$' } | Select-Object -First 1)
+              if (-not $portLine) { Start-Sleep -Milliseconds 100 }
+            }
+            Check ([bool]$portLine) 'loopback-listener-ready'
+            $base = 'http://127.0.0.1:' + (($portLine[0] -split '=')[1])
+            $normal = Invoke-RestMethod -Uri "$base/ok" -Method Get -MaximumRedirection 0 -TimeoutSec 8
+            Check ($normal.success -is [bool] -and $normal.success -and $normal.result -is [array] -and $normal.result.Count -eq 0) 'real-http-json-response'
+            $redirectOutcome = 'rejected'
+            try {
+              $res = Invoke-RestMethod -Uri "$base/redirect" -Method Get -MaximumRedirection 0 -TimeoutSec 8
+              $redirectOutcome = if ($res.success -eq $true) { 'returned-success-shaped-body' } else { 'returned-other-body' }
+            } catch { $redirectOutcome = 'exception' }
+            Write-Output "DIAGNOSTIC restmethod_redirect=$redirectOutcome"
+            $strictRejected = $false
+            try {
+              $res = Invoke-WebRequest -Uri "$base/redirect" -UseBasicParsing -Method Get -MaximumRedirection 0 -TimeoutSec 8
+              if ([int]$res.StatusCode -ne 200) { $strictRejected = $true }
+            } catch { $strictRejected = $true }
+            Check $strictRejected 'status-aware-redirect-refusal'
+            $normalWeb = Invoke-WebRequest -Uri "$base/ok" -UseBasicParsing -Method Get -MaximumRedirection 0 -TimeoutSec 8
+            Check ([int]$normalWeb.StatusCode -eq 200 -and (ConvertFrom-Json $normalWeb.Content).success -is [bool]) 'status-aware-json-success'
+            Start-Sleep -Milliseconds 400
+            $observed = @(Receive-Job $job -Keep | Where-Object { $_ -like 'REQUEST=*' })
+            Check ($observed.Count -eq 4 -and @($observed | Where-Object { $_ -eq 'REQUEST=/target' }).Count -eq 0) 'no-follow-and-exact-request-count'
+          } finally {
+            Stop-Job $job -ErrorAction SilentlyContinue
+            Remove-Job $job -Force -ErrorAction SilentlyContinue
+          }
+          Write-Output 'PUBLIC_SYNTHETIC_PS51_PROBE_COMPLETE'
